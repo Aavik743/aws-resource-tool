@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.env.*
+.aws/
+manifests/
+logs/
+.pytest_cache/
+build/
+dist/
+.coverage
+.coverage.*
+htmlcov/
+*.log
+.DS_Store
+Thumbs.db
+GitHub Copilot Prompts.md
+Implementation Plan.md
+User Guide.md

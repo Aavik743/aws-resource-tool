@@ -1,0 +1,209 @@
+"""Tests for CLI dispatch, menus and secret-safe errors."""
+
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from botocore.exceptions import ClientError, EndpointConnectionError
+
+from aws_cli import registry
+from aws_cli.cli import main
+
+
+class CliTests(unittest.TestCase):
+    def test_whoami_uses_selected_profile_and_prints_identity(self):
+        session = Mock(region_name="us-east-1")
+        session.client.return_value.get_caller_identity.return_value = {
+            "Account": "325880643273", "Arn": "arn:aws:iam::325880643273:user/test"
+        }
+        out = io.StringIO()
+        with patch("aws_cli.auth.boto3.Session", return_value=session), \
+                patch("aws_cli.cli.create_session", return_value=session) as create, \
+                redirect_stdout(out):
+            self.assertEqual(main(["whoami", "--profile", "dev"]), 0)
+        create.assert_called_once_with("dev", None, None)
+        self.assertIn("325880643273", out.getvalue())
+        self.assertIn("arn:aws:iam::325880643273:user/test", out.getvalue())
+        self.assertIn("us-east-1", out.getvalue())
+        session.client.assert_called_once_with("sts")
+
+    def test_aws_error_does_not_print_service_message(self):
+        session = Mock()
+        session.client.return_value.get_caller_identity.side_effect = ClientError(
+            {"Error": {"Code": "Denied", "Message": "secret-value"}}, "GetCallerIdentity"
+        )
+        err = io.StringIO()
+        with patch("aws_cli.cli.create_session", return_value=session), redirect_stderr(err):
+            self.assertEqual(main(["whoami"]), 1)
+        self.assertNotIn("secret-value", err.getvalue())
+        self.assertIn("operation=GetCallerIdentity, code=Denied", err.getvalue())
+
+    def test_aws_error_rejects_unsafe_diagnostic_fields(self):
+        error = ClientError({"Error": {"Code": "bad code\nsecret-value",
+                                       "Message": "secret-value"}},
+                            "bad-operation\nsecret-value")
+        err = io.StringIO()
+        with patch("aws_cli.cli.run", side_effect=error), redirect_stderr(err):
+            self.assertEqual(main(["whoami"]), 1)
+        self.assertIn("operation=unknown, code=unknown", err.getvalue())
+        self.assertNotIn("secret-value", err.getvalue())
+
+    def test_network_error_does_not_expose_endpoint(self):
+        error = EndpointConnectionError(endpoint_url="https://secret-value.example")
+        err = io.StringIO()
+        with patch("aws_cli.cli.run", side_effect=error), redirect_stderr(err):
+            self.assertEqual(main(["whoami"]), 1)
+        self.assertIn("EndpointConnectionError", err.getvalue())
+        self.assertNotIn("secret-value", err.getvalue())
+
+    def test_create_multiselect_and_cancel(self):
+        from aws_cli.cli import select_numbers
+        with patch("builtins.input", side_effect=["invalid", "1, 3"]), redirect_stdout(io.StringIO()):
+            self.assertEqual(select_numbers(3), [1, 3])
+        with patch("builtins.input", return_value="0"):
+            self.assertEqual(select_numbers(3), [])
+
+    def test_tag_and_delete_cancel_without_aws_calls(self):
+        for command in ("tag", "delete"):
+            with self.subTest(command=command), patch("builtins.input", return_value="0"), \
+                    patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()):
+                self.assertEqual(main([command]), 1)
+                session.assert_not_called()
+
+    def test_status_prints_sqs_and_sns_manual_checks(self):
+                suffix = "12345678-1234-4234-8234-123456789abc"
+                queue = f"https://sqs.us-east-1.amazonaws.com/325880643273/aws-resource-{suffix}"
+                topic = f"arn:aws:sns:us-east-1:325880643273:aws-resource-{suffix}"
+                run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+                    {"type": "sqs", "id": queue, "status": "DELETE_PENDING"},
+                    {"type": "sns", "id": topic, "status": "DELETE_PENDING"},
+                ]}
+                output = io.StringIO()
+                with patch("aws_cli.cli.manifests.inventory", return_value=[run]), redirect_stdout(output):
+                    self.assertEqual(main(["status"]), 0)
+                self.assertIn(f"sqs get-queue-attributes --queue-url {queue}", output.getvalue())
+                self.assertIn(f"sns get-topic-attributes --topic-arn {topic}", output.getvalue())
+                self.assertIn("not conclusive", output.getvalue())
+
+    def test_status_prints_iam_policy_manual_check(self):
+        arn = "arn:aws:iam::325880643273:policy/aws-resource-12345678-1234-4234-8234-123456789abc"
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+            {"type": "iam-policy", "id": arn, "status": "DELETE_PENDING"}]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), redirect_stdout(output):
+            self.assertEqual(main(["status"]), 0)
+        self.assertIn(f"iam get-policy --policy-arn {arn}", output.getvalue())
+        self.assertIn("eventually consistent", output.getvalue())
+
+    def test_flags_and_status_fail_closed(self):
+        for args in (["tag", "--run", "x"], ["delete", "--run", "x"]):
+            with self.subTest(args=args), patch("aws_cli.cli.create_session") as session, \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)
+                session.assert_not_called()
+
+    def test_unimplemented_type_is_blocked_before_authentication(self):
+        for kind in ("ssm", "apigw-rest"):
+            error = io.StringIO()
+            with self.subTest(kind=kind), patch("aws_cli.cli.create_session") as session, \
+                    redirect_stderr(error):
+                self.assertEqual(main(["create", "--types", kind, "--yes"]), 1)
+                self.assertIn("blocked", error.getvalue())
+                session.assert_not_called()
+
+    def test_ssm_is_not_in_the_create_catalog(self):
+        self.assertNotIn("ssm", dict(registry.CATALOG))
+
+    def test_missing_manifest_directory_fails_before_authentication(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("aws_cli.cli.Path", return_value=Path(directory) / "missing"), \
+                patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["status"]), 1)
+            session.assert_not_called()
+
+    def test_status_explains_pending_deletion_evidence(self):
+        bucket = "aws-resource-12345678-1234-4234-8234-123456789abc"
+        table = "arn:aws:dynamodb:us-east-1:325880643273:table/aws-resource-test"
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+            {"type": "s3", "id": f"arn:aws:s3:::{bucket}", "status": "DELETE_PENDING",
+             "delete_acknowledged": True},
+            {"type": "dynamodb", "id": table, "status": "DELETE_PENDING"},
+            {"type": "s3", "id": "active", "status": "ACTIVE"},
+        ]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), \
+                patch("aws_cli.cli.create_session") as session, redirect_stdout(output):
+            self.assertEqual(main(["status"]), 0)
+        lines = output.getvalue().splitlines()
+        text = "\n".join(lines)
+        self.assertIn("DELETE_PENDING (AWS acknowledged delete request; completion unconfirmed)", text)
+        self.assertIn("DELETE_PENDING (delete outcome unknown; manual investigation required)", text)
+        self.assertIn(f"s3api head-bucket --bucket {bucket} --expected-bucket-owner 325880643273", text)
+        self.assertIn(f"dynamodb describe-table --table-name {table} --query Table.TableStatus", text)
+        self.assertIn("HeadBucket 400/403/404 is ambiguous", text)
+        self.assertIn("eventually consistent read", text)
+        self.assertIn("does not read this tool's --env-file", text)
+        self.assertTrue(lines[-1].endswith("active ACTIVE"))
+        session.assert_not_called()
+
+    def test_status_refuses_unsafe_manual_commands(self):
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+            {"type": "dynamodb", "id": "arn:aws:dynamodb:us-east-1:325880643273:table/x;danger",
+             "status": "DELETE_PENDING"}
+        ]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), redirect_stdout(output):
+            self.assertEqual(main(["status"]), 0)
+        self.assertIn("Manual command unavailable", output.getvalue())
+        self.assertNotIn("dynamodb describe-table", output.getvalue())
+
+    def test_help_and_unknown_verbs(self):
+        for args, code in ((["create", "--help"], 0), (["s3", "ls"], 2)):
+            with self.subTest(args=args), redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                main(args)
+            self.assertEqual(exit.exception.code, code)
+
+    def test_env_file_option_and_profile_conflict_for_all_verbs(self):
+        from aws_cli.cli import create_parser
+
+        parser = create_parser()
+        for verb in ("create", "tag", "delete", "status", "whoami"):
+            with self.subTest(verb=verb):
+                args = parser.parse_args([verb, "--env-file", "keys.env"])
+                self.assertEqual(args.env_file, Path("keys.env"))
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                    parser.parse_args([verb, "--env-file", "keys.env", "--profile", "dev"])
+                self.assertEqual(exit.exception.code, 2)
+
+    def test_env_file_does_not_prevent_interactive_menu(self):
+        with patch("aws_cli.registry.HANDLERS", {"s3": Mock()}), \
+                patch("builtins.input", return_value="0"), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["create", "--env-file", "keys.env"]), 0)
+
+    def test_whoami_passes_env_file(self):
+        session = Mock(region_name="us-east-1")
+        session.client.return_value.get_caller_identity.return_value = {
+            "Account": "325880643273", "Arn": "test-arn"
+        }
+        with patch("aws_cli.cli.create_session", return_value=session) as create, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["whoami", "--env-file", "keys.env"]), 0)
+        create.assert_called_once_with(None, None, Path("keys.env"))
+
+    def test_malformed_env_file_does_not_expose_secret(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text("AWS_SECRET_ACCESS_KEY='secret-marker\n", encoding="utf-8")
+            output, error = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(error):
+                self.assertEqual(main(["whoami", "--env-file", str(path)]), 1)
+            self.assertIn("Malformed credentials file", error.getvalue())
+            self.assertNotIn("secret-marker", output.getvalue() + error.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
