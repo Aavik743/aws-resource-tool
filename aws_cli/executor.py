@@ -1,10 +1,13 @@
 """Fail-closed lifecycle execution for registered handlers."""
 
 import getpass
+import json
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+from botocore.exceptions import ClientError
 
 from . import manifests, registry
 from .auth import caller_identity
@@ -114,6 +117,9 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     if dry_run:
         return None
     image = handler_for("ec2-instance").image(session, bundle["image_id"]) if instances else None
+    zone = handler_for("ec2-instance").availability_zone(session, bundle["instance_type"]) if instances else None
+    if zone:
+        print(f"Instance Availability Zone: {zone}")
     run_id = str(uuid.uuid4())
     owner = {"team": "omnitrix", "managed-by": "aws-resource-tool",
              "created-by": getpass.getuser(), "run-id": run_id}
@@ -134,6 +140,8 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 record["best_effort_child_cleanup"] = True
             else:
                 record["managed_parent"] = instance_spec.key
+                if item.kind == "subnet":
+                    record["availability_zone"] = zone
         manifest["resources"].append(record)
     manifests.save(root, manifest)
     print(f"Run ID: {run_id}")
@@ -150,8 +158,22 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         manifests.save(root, manifest)
         handler = handler_for(record["type"])
         if isinstance(handler, InstanceHandler):
-            receipt = handler.launch(session, record["name"], {**user_tags, **owner}, dependencies,
-                                     image, bundle["instance_type"])
+            try:
+                receipt = handler.launch(session, record["name"], {**user_tags, **owner}, dependencies,
+                                         image, bundle["instance_type"])
+            except ClientError as exc:
+                metadata = exc.response.get("ResponseMetadata", {})
+                if exc.operation_name == "RunInstances" and \
+                        exc.response.get("Error", {}).get("Code") == "Unsupported" and \
+                        metadata.get("HTTPStatusCode") == 400 and \
+                        isinstance(metadata.get("RequestId"), str) and metadata["RequestId"]:
+                    record["status"] = "CANCELLED"
+                    record["launch_rejection"] = {"code": "Unsupported", "request_id": metadata["RequestId"]}
+                    manifests.save(root, manifest)
+                raise
+        elif instances and record["type"] == "subnet":
+            receipt = handler.create_in_zone(session, record["name"], {**user_tags, **owner},
+                                             dependencies, zone)
         else:
             receipt = handler.create(session, record["name"], {**user_tags, **owner}, dependencies)
         if not isinstance(receipt, (CreatedResource, InstanceReceipt)) or \
@@ -172,6 +194,8 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         manifests.save(root, manifest)
         if not valid_identity:
             raise ValueError("Create returned an ID without creation evidence; manual investigation required.")
+        if instances and record["type"] == "subnet":
+            handler.verify_zone(session, record["id"], zone)
         if isinstance(handler, InstanceHandler):
             discover_instance(session, root, manifest, record, handler)
         if isinstance(handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)):
@@ -292,6 +316,8 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
         matcher = handler.matches_creation_identity if initializing else handler.matches_identity
     if not matcher(session, resource["id"], resource["creation_identity"]):
         raise ValueError("Tracked resource identity has changed.")
+    if resource["type"] == "subnet" and "availability_zone" in resource:
+        handler.verify_zone(session, resource["id"], resource["availability_zone"])
     actual = handler.read_tags(session, resource["id"])
     if any(actual.get(k) != v for k, v in owner.items()):
         raise ValueError("Resource ownership could not be verified.")
@@ -352,6 +378,146 @@ def observe_volume_deletion(session, root: Path, manifest: dict, resource: dict,
         detail = f"{detail}; {count}/3 spaced observations recorded"
     manifests.save(root, manifest)
     return detail, True
+
+
+def reconcile_rejected_launch(session, root: Path, run_id: str, event_id: str) -> tuple[str, bool]:
+    """Reconcile a recorded CloudTrail rejection using best-effort absence checks."""
+    try:
+        if str(uuid.UUID(event_id)) != event_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("A valid CloudTrail event ID is required.") from exc
+    manifest = manifests.load(root, run_id)
+    if guard(session).get("Account") != manifest.get("account") or session.region_name != manifest.get("region"):
+        raise ValueError("Manifest account or region does not match the caller.")
+    parents = [item for item in manifest["resources"] if item.get("type") == "ec2-instance"]
+    if len(parents) != 1:
+        raise ValueError("Exactly one tracked instance is required.")
+    parent = parents[0]
+    if parent.get("status") != "CREATING" or parent.get("id") is not None or parent.get("created") is not False:
+        raise ValueError("Instance launch is not in the expected uncertain state.")
+    children = [item for item in manifest["resources"] if item.get("managed_parent") == parent.get("key")]
+    if Counter(item.get("type") for item in children) != Counter(["vpc", "subnet", "security-group"]) or \
+            set(parent.get("dependencies", [])) != {item.get("key") for item in children}:
+        raise ValueError("Instance network dependencies are incomplete.")
+    for child in children:
+        verify(session, manifest, child)
+    config = parent.get("bundle_config")
+    if not isinstance(config, dict) or set(config) != {"image_id", "instance_type"} or \
+            not isinstance(parent.get("name"), str):
+        raise ValueError("Instance launch evidence is incomplete.")
+    try:
+        created_at = datetime.fromisoformat(manifest["created_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Manifest creation timestamp is invalid.") from exc
+    if created_at.utcoffset() is None:
+        raise ValueError("Manifest creation timestamp is invalid.")
+
+    trail = session.client("cloudtrail")
+    response = trail.lookup_events(LookupAttributes=[{"AttributeKey": "EventId", "AttributeValue": event_id}])
+    events = response.get("Events")
+    if response.get("NextToken") or not isinstance(events, list) or len(events) != 1 or \
+            not isinstance(events[0], dict) or events[0].get("EventId") != event_id:
+        raise ValueError("CloudTrail rejection evidence is incomplete.")
+    try:
+        event = json.loads(events[0]["CloudTrailEvent"])
+        request = event["requestParameters"]
+        event_time = datetime.fromisoformat(event["eventTime"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("CloudTrail rejection evidence is invalid.") from exc
+    if not isinstance(event, dict) or not isinstance(request, dict) or event_time.utcoffset() is None or \
+            event_time < created_at.replace(microsecond=0) or event.get("eventID") != event_id or \
+            event.get("eventName") != "RunInstances" or event.get("eventSource") != "ec2.amazonaws.com" or \
+            event.get("awsRegion") != manifest["region"] or event.get("recipientAccountId") != manifest["account"] or \
+            not isinstance(event.get("userIdentity"), dict) or \
+            event["userIdentity"].get("arn") != manifest["caller_arn"] or \
+            event.get("errorCode") != "Client.Unsupported" or request.get("clientToken") != parent["name"] or \
+            request.get("instanceType") != config["instance_type"] or request.get("instancesSet") != {
+                "items": [{"imageId": config["image_id"], "minCount": 1, "maxCount": 1}]}:
+        raise ValueError("CloudTrail rejection does not match the tracked launch.")
+
+    token = None
+    seen = set()
+    found = False
+    for _ in range(1000):
+        params = {"LookupAttributes": [{"AttributeKey": "EventName", "AttributeValue": "RunInstances"}],
+                  "StartTime": created_at.replace(microsecond=0)}
+        if token is not None:
+            params["NextToken"] = token
+        page = trail.lookup_events(**params)
+        entries = page.get("Events")
+        if not isinstance(entries, list):
+            raise ValueError("CloudTrail launch history is incomplete.")
+        for entry in entries:
+            try:
+                details = json.loads(entry["CloudTrailEvent"])
+                request_details = details["requestParameters"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("CloudTrail launch history is incomplete.") from exc
+            if not isinstance(request_details, dict):
+                raise ValueError("CloudTrail launch history is incomplete.")
+            if request_details.get("clientToken") == parent["name"]:
+                if details.get("eventID") != event_id:
+                    raise ValueError("Another launch attempt used the tracked client token.")
+                found = True
+        token = page.get("NextToken")
+        if token is None:
+            break
+        if not isinstance(token, str) or not token or token in seen:
+            raise ValueError("CloudTrail pagination is invalid.")
+        seen.add(token)
+    else:
+        raise ValueError("CloudTrail launch history exceeded the page limit.")
+    if not found:
+        raise ValueError("CloudTrail launch history does not yet include the rejection.")
+
+    client = InstanceHandler.client(session)
+    vpc = next(item["id"] for item in children if item["type"] == "vpc")
+    checks = [
+        (client.describe_instances(Filters=[{"Name": "client-token", "Values": [parent["name"]]}]), "Reservations"),
+        (client.describe_network_interfaces(Filters=[{"Name": "vpc-id", "Values": [vpc]}]), "NetworkInterfaces"),
+        (client.describe_volumes(Filters=[{"Name": "tag:run-id", "Values": [run_id]}]), "Volumes"),
+    ]
+    for response, key in checks:
+        items = response.get(key)
+        if not isinstance(items, list) or response.get("NextToken"):
+            raise ValueError("Related resources listing is incomplete; launch remains uncertain.")
+        if items:
+            parent.pop("rejection_observations", None)
+            parent.pop("rejection_first_at", None)
+            parent.pop("rejection_last_at", None)
+            parent.pop("rejection_event_id", None)
+            manifests.save(root, manifest)
+            raise ValueError("Related resources observed; launch remains uncertain.")
+
+    observed_at = datetime.fromisoformat(now())
+    first_value, last_value = parent.get("rejection_first_at"), parent.get("rejection_last_at")
+    count = parent.get("rejection_observations", 0)
+    if first_value is None and last_value is None and count == 0:
+        first = last = observed_at
+        count = 1
+    else:
+        if parent.get("rejection_event_id") != event_id or not isinstance(first_value, str) or \
+                not isinstance(last_value, str) or not isinstance(count, int) or count < 1:
+            raise ValueError("Rejected launch observation checkpoint is invalid.")
+        first, last = datetime.fromisoformat(first_value), datetime.fromisoformat(last_value)
+        if first.utcoffset() is None or last.utcoffset() is None or observed_at < last or last < first:
+            raise ValueError("Rejected launch observation timestamps are invalid.")
+        if (observed_at - last).total_seconds() >= 60:
+            last = observed_at
+            count += 1
+    parent.update(rejection_event_id=event_id, rejection_first_at=first.isoformat(),
+                  rejection_last_at=last.isoformat(), rejection_observations=count)
+    if count >= 3 and (last - first).total_seconds() >= 120:
+        parent["status"] = "CANCELLED"
+        parent["launch_rejection"] = {"event_id": event_id, "code": "Unsupported", "best_effort": True}
+        detail = "rejected launch reconciled; ready for network cleanup; absence remains unverified"
+        unresolved = False
+    else:
+        detail = f"rejected launch observed; {count}/3 spaced absence observations recorded"
+        unresolved = True
+    manifests.save(root, manifest)
+    return detail, unresolved
 
 
 def check_instance_children(session, root: Path, manifest: dict, resource: dict,
@@ -732,6 +898,8 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                     key: Dependency(by_key[key]["type"], by_key[key]["id"])
                     for key in resource["dependencies"]
                 }
+                if resource["type"] == "subnet" and "availability_zone" in resource:
+                    handler.verify_zone(session, resource["id"], resource["availability_zone"])
                 guard(session)
                 if isinstance(handler, DhcpOptionsHandler):
                     verify(session, manifest, resource, statuses=("UNVERIFIED",))

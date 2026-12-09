@@ -158,6 +158,18 @@ class VPCLifecycleTests(unittest.TestCase):
         self.client.describe_security_groups.assert_not_called()
         self.client.describe_network_acls.assert_not_called()
 
+    def test_instance_subnet_uses_and_verifies_selected_zone(self):
+        handler = SubnetHandler()
+        self.client.create_subnet.return_value = {"Subnet": {"SubnetId": "subnet-01"}}
+        receipt = handler.create_in_zone(self.session, "aws-resource-test", TAGS, self.dependency, "us-east-1a")
+        self.assertEqual(self.client.create_subnet.call_args.kwargs["AvailabilityZone"], "us-east-1a")
+        self.client.describe_subnets.return_value = {"Subnets": [{
+            "SubnetId": receipt.resource_id, "AvailabilityZone": "us-east-1a",
+        }]}
+        handler.verify_zone(self.session, receipt.resource_id, "us-east-1a")
+        with self.assertRaisesRegex(ValueError, "Availability Zone"):
+            handler.verify_zone(self.session, receipt.resource_id, "us-east-1e")
+
     def test_only_confirmed_not_found_means_absent(self):
         handler = VPCHandler()
         self.client.describe_vpcs.side_effect = ClientError(

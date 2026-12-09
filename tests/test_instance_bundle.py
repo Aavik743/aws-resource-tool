@@ -1,11 +1,13 @@
 """Offline tests for managed instance bundle checkpoints and cleanup."""
 
+import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from aws_cli import executor, manifests, registry
 from aws_cli.handlers.ec2_instance import InstanceHandler, InstanceReceipt
@@ -22,6 +24,13 @@ class NetworkHandler:
         resource_id = f"{self.kind}-1"
         self.resources[resource_id] = dict(tags)
         return CreatedResource(resource_id, resource_id)
+
+    def create_in_zone(self, session, name, tags, dependencies, zone):
+        self.created_zone = zone
+        return self.create(session, name, tags, dependencies)
+
+    def verify_zone(self, session, resource_id, zone):
+        self.verified_zone = zone
 
     def exists(self, session, resource_id):
         return resource_id in self.resources
@@ -70,6 +79,7 @@ class InstanceBundleTests(unittest.TestCase):
                                          if key != "ec2-instance"}, clear=True),
             patch("aws_cli.executor.guard", return_value={"Account": "325880643273", "Arn": "test"}),
             patch.object(self.instance, "image", return_value={"image_id": "ami-test"}),
+            patch.object(self.instance, "availability_zone", return_value="us-east-1a"),
             patch.object(self.instance, "launch", side_effect=self.launch),
             patch.object(self.instance, "exists", return_value=True),
             patch.object(self.instance, "matches_identity", return_value=True),
@@ -119,6 +129,61 @@ class InstanceBundleTests(unittest.TestCase):
         run_id = executor.create(self.session, self.root, self.kinds, {}, plan=self.plan,
                                  bundle={"image_id": "ami-test", "instance_type": "t3.micro"})
         return manifests.load(self.root, run_id)
+
+    def test_selects_instance_offering_before_network_creation(self):
+        run = self.create_run()
+        subnet = run["resources"][1]
+        self.instance.availability_zone.assert_called_once_with(self.session, "t3.micro")
+        self.assertEqual(subnet["availability_zone"], "us-east-1a")
+        self.assertEqual(self.networks["subnet"].created_zone, "us-east-1a")
+        self.assertEqual(self.networks["subnet"].verified_zone, "us-east-1a")
+
+    def test_missing_offering_fails_before_network_creation(self):
+        self.instance.availability_zone.side_effect = ValueError("No compatible availability zone")
+        with self.assertRaisesRegex(ValueError, "No compatible availability zone"):
+            self.create_run()
+        self.assertEqual(list(self.root.glob("*.json")), [])
+        self.assertTrue(all(not handler.resources for handler in self.networks.values()))
+        self.instance.launch.assert_not_called()
+
+    def test_explicit_unsupported_launch_can_clean_up_managed_network(self):
+        self.instance.launch.side_effect = ClientError({
+            "Error": {"Code": "Unsupported", "Message": "unsupported zone"},
+            "ResponseMetadata": {"HTTPStatusCode": 400, "RequestId": "request-1"},
+        }, "RunInstances")
+        with self.assertRaises(ClientError):
+            self.create_run()
+        run = manifests.inventory(self.root)[0]
+        self.assertEqual(run["resources"][-1]["status"], "CANCELLED")
+        self.events.clear()
+        executor.change(self.session, self.root, run, run["resources"][:-1], "delete")
+        self.assertEqual(self.events, ["security-group", "subnet", "vpc"])
+
+    def test_other_or_incomplete_launch_errors_remain_uncertain(self):
+        for error in (
+                {"Error": {"Code": "Unsupported"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+                {"Error": {"Code": "InternalError"}, "ResponseMetadata": {
+                    "HTTPStatusCode": 500, "RequestId": "request-1"}}):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                self.instance.launch.side_effect = ClientError(error, "RunInstances")
+                with self.assertRaises(ClientError):
+                    self.create_run()
+                run = manifests.inventory(self.root)[0]
+                self.assertEqual(run["resources"][-1]["status"], "CREATING")
+                with self.assertRaisesRegex(ValueError, "independently"):
+                    executor.change(self.session, self.root, run, run["resources"][:-1], "delete")
+
+    def test_subnet_zone_mismatch_remains_unverified_during_recovery(self):
+        with patch.object(self.networks["subnet"], "verify_zone",
+                          side_effect=ValueError("Subnet zone mismatch")):
+            with self.assertRaisesRegex(ValueError, "Subnet zone mismatch"):
+                self.create_run()
+            run = manifests.inventory(self.root)[0]
+            self.assertEqual(run["resources"][1]["status"], "UNVERIFIED")
+            with self.assertRaisesRegex(ValueError, "Subnet zone mismatch"):
+                executor.recover(self.session, self.root, run["run_id"])
+            self.instance.launch.assert_not_called()
 
     def test_grouped_tag_termination_and_best_effort_cleanup(self):
         run = self.create_run()
@@ -195,6 +260,85 @@ class InstanceBundleTests(unittest.TestCase):
         results, unresolved = executor.recover(self.session, self.root, run["run_id"])
         self.assertTrue(unresolved)
         self.assertIn("uncertain creation", results[-1])
+
+    def rejected_launch_fixture(self):
+        self.instance.launch.side_effect = EndpointConnectionError(endpoint_url="https://ec2.invalid")
+        with self.assertRaises(EndpointConnectionError):
+            self.create_run()
+        run = manifests.inventory(self.root)[0]
+        parent = run["resources"][-1]
+        event_id = "904fb4b3-a5a2-471f-8776-95f749381c0c"
+        event = {
+            "eventID": event_id, "eventName": "RunInstances", "eventSource": "ec2.amazonaws.com",
+            "awsRegion": "us-east-1", "recipientAccountId": run["account"],
+            "userIdentity": {"arn": run["caller_arn"]}, "errorCode": "Client.Unsupported",
+            "eventTime": (datetime.fromisoformat(run["created_at"]) + timedelta(seconds=1)).isoformat(),
+            "requestParameters": {
+                "clientToken": parent["name"], "instanceType": "t3.micro",
+                "instancesSet": {"items": [{"imageId": "ami-test", "minCount": 1, "maxCount": 1}]},
+            },
+        }
+        cloudtrail, ec2 = Mock(), Mock()
+        self.session.client.side_effect = lambda service, **kwargs: cloudtrail if service == "cloudtrail" else ec2
+        cloudtrail.lookup_events.return_value = {"Events": [
+            {"EventId": event_id, "CloudTrailEvent": json.dumps(event)},
+        ]}
+        ec2.describe_instances.return_value = {"Reservations": []}
+        ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
+        ec2.describe_volumes.return_value = {"Volumes": []}
+        return run, event_id, event, cloudtrail, ec2
+
+    def test_explicit_rejected_launch_recovery_requires_three_spaced_observations(self):
+        run, event_id, _, _, _ = self.rejected_launch_fixture()
+        start = datetime.fromisoformat(run["created_at"]) + timedelta(seconds=3)
+        with patch("aws_cli.executor.now", side_effect=[
+                start.isoformat(), (start + timedelta(seconds=60)).isoformat(),
+                (start + timedelta(seconds=120)).isoformat()]):
+            for expected in ("1/3", "2/3", "ready for network cleanup"):
+                message, unresolved = executor.reconcile_rejected_launch(
+                    self.session, self.root, run["run_id"], event_id)
+                self.assertIn(expected, message)
+                self.assertEqual(unresolved, expected != "ready for network cleanup")
+        saved = manifests.load(self.root, run["run_id"])
+        self.assertEqual(saved["resources"][-1]["status"], "CANCELLED")
+        self.assertEqual(saved["resources"][-1]["launch_rejection"]["event_id"], event_id)
+        executor.change(self.session, self.root, saved, saved["resources"][:-1], "delete")
+        self.assertEqual(self.events, ["security-group", "subnet", "vpc"])
+
+    def test_rejected_launch_recovery_fails_closed_for_wrong_evidence_or_children(self):
+        run, event_id, event, cloudtrail, ec2 = self.rejected_launch_fixture()
+        event["requestParameters"]["clientToken"] = "other-token"
+        cloudtrail.lookup_events.return_value["Events"][0]["CloudTrailEvent"] = json.dumps(event)
+        with self.assertRaisesRegex(ValueError, "CloudTrail"):
+            executor.reconcile_rejected_launch(self.session, self.root, run["run_id"], event_id)
+        event["requestParameters"]["clientToken"] = run["resources"][-1]["name"]
+        cloudtrail.lookup_events.return_value["Events"][0]["CloudTrailEvent"] = json.dumps(event)
+        ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": [{"NetworkInterfaceId": "eni-other"}]}
+        with self.assertRaisesRegex(ValueError, "resources observed"):
+            executor.reconcile_rejected_launch(self.session, self.root, run["run_id"], event_id)
+        self.assertEqual(manifests.load(self.root, run["run_id"])["resources"][-1]["status"], "CREATING")
+        self.assertEqual(self.events, [])
+
+    def test_rejected_launch_recovery_rejects_another_attempt_and_resets_on_children(self):
+        run, event_id, event, cloudtrail, ec2 = self.rejected_launch_fixture()
+        start = datetime.fromisoformat(run["created_at"]) + timedelta(seconds=3)
+        with patch("aws_cli.executor.now", return_value=start.isoformat()):
+            executor.reconcile_rejected_launch(self.session, self.root, run["run_id"], event_id)
+        ec2.describe_volumes.return_value = {"Volumes": [{"VolumeId": "vol-1"}]}
+        with self.assertRaisesRegex(ValueError, "resources observed"):
+            executor.reconcile_rejected_launch(self.session, self.root, run["run_id"], event_id)
+        parent = manifests.load(self.root, run["run_id"])["resources"][-1]
+        self.assertNotIn("rejection_observations", parent)
+        ec2.describe_volumes.return_value = {"Volumes": []}
+        other_event = {**event, "eventID": "other-event"}
+        cloudtrail.lookup_events.side_effect = [
+            {"Events": [{"EventId": event_id, "CloudTrailEvent": json.dumps(event)}]},
+            {"Events": [{"EventId": event_id, "CloudTrailEvent": json.dumps(event)},
+                        {"EventId": "other-event", "CloudTrailEvent": json.dumps(other_event)}]},
+        ]
+        with self.assertRaisesRegex(ValueError, "Another launch attempt"):
+            executor.reconcile_rejected_launch(self.session, self.root, run["run_id"], event_id)
+        self.assertEqual(manifests.load(self.root, run["run_id"])["resources"][-1]["status"], "CREATING")
 
     def test_interrupted_network_creation_never_retries(self):
         for kind in ("vpc", "subnet", "security-group"):

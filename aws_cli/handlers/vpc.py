@@ -247,12 +247,22 @@ class SubnetHandler(EC2ResourceHandler):
 
     def create(self, session, name: str, tags: dict[str, str],
                dependencies: dict[str, Dependency]) -> CreatedResource:
+        return self._create(session, name, tags, dependencies)
+
+    def create_in_zone(self, session, name: str, tags: dict[str, str],
+                       dependencies: dict[str, Dependency], zone: str) -> CreatedResource:
+        if not isinstance(zone, str) or not zone:
+            raise ValueError("An availability zone is required for the instance subnet.")
+        return self._create(session, name, tags, dependencies, zone)
+
+    def _create(self, session, name: str, tags: dict[str, str],
+                dependencies: dict[str, Dependency], zone: str | None = None) -> CreatedResource:
         vpc_id = _vpc_dependency(dependencies)
-        response = self.client(session).create_subnet(
-            VpcId=vpc_id,
-            CidrBlock="10.0.1.0/24",
-            TagSpecifications=_tags(tags, self.resource_type, name),
-        )
+        params = {"VpcId": vpc_id, "CidrBlock": "10.0.1.0/24",
+                  "TagSpecifications": _tags(tags, self.resource_type, name)}
+        if zone is not None:
+            params["AvailabilityZone"] = zone
+        response = self.client(session).create_subnet(**params)
         subnet = response["Subnet"]
         resource_id = subnet["SubnetId"]
         identity = self._identity({
@@ -260,6 +270,11 @@ class SubnetHandler(EC2ResourceHandler):
             "MapPublicIpOnLaunch": False,
         })
         return CreatedResource(resource_id, identity)
+
+    def verify_zone(self, session, resource_id: str, zone: str) -> None:
+        subnet = self._resource(session, resource_id)
+        if subnet is None or subnet.get("AvailabilityZone") != zone:
+            raise ValueError("The instance subnet Availability Zone could not be verified.")
 
     def initialize(self, session, resource_id: str, identity: str,
                    dependencies: dict[str, Dependency]) -> None:

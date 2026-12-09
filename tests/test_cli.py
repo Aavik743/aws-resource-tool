@@ -14,6 +14,35 @@ from aws_cli.cli import main
 
 
 class CliTests(unittest.TestCase):
+    def test_rejected_launch_recovery_requires_confirmation(self):
+        with patch("aws_cli.cli.manifests.load"), \
+                patch("aws_cli.cli.create_session") as create, \
+                patch("builtins.input", return_value="n"), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["status", "--run", "run", "--recover",
+                                   "--rejected-launch-event",
+                                   "904fb4b3-a5a2-471f-8776-95f749381c0c"]), 0)
+        create.assert_not_called()
+
+    def test_rejected_launch_event_requires_recovery(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["status", "--run", "run",
+                                   "--rejected-launch-event",
+                                   "904fb4b3-a5a2-471f-8776-95f749381c0c"]), 1)
+
+    def test_rejected_launch_recovery_dispatches_after_confirmation(self):
+        session = Mock()
+        with patch("aws_cli.cli.manifests.load"), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.create_session", return_value=session), \
+                patch("aws_cli.cli.executor.reconcile_rejected_launch",
+                      return_value=("1/3 observations", True)) as recover, \
+                patch("builtins.input", return_value="y"), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["status", "--run", "run", "--recover",
+                                   "--rejected-launch-event",
+                                   "904fb4b3-a5a2-471f-8776-95f749381c0c"]), 1)
+        recover.assert_called_once_with(session, Path("manifests"), "run",
+                                        "904fb4b3-a5a2-471f-8776-95f749381c0c")
+
     def test_whoami_uses_selected_profile_and_prints_identity(self):
         session = Mock(region_name="us-east-1")
         session.client.return_value.get_caller_identity.return_value = {

@@ -94,6 +94,46 @@ class InstanceHandler(EC2ResourceHandler):
             raise ValueError("AMI root EBS mapping could not be verified.")
         return {"image_id": image_id, "root": root, "devices": devices}
 
+    def availability_zone(self, session, instance_type: str) -> str:
+        client = self.client(session)
+        zones = client.describe_availability_zones().get("AvailabilityZones")
+        if not isinstance(zones, list):
+            raise ValueError("Availability Zone listing is incomplete.")
+        available = {
+            zone["ZoneName"] for zone in zones
+            if isinstance(zone, dict) and isinstance(zone.get("ZoneName"), str) and zone["ZoneName"]
+            and zone.get("RegionName") == session.region_name and zone.get("State") == "available"
+            and zone.get("ZoneType") == "availability-zone"
+            and zone.get("OptInStatus") in ("opt-in-not-required", "opted-in")
+        }
+        offerings = set()
+        token = None
+        seen_tokens = set()
+        for _ in range(1000):
+            params = {"LocationType": "availability-zone",
+                      "Filters": [{"Name": "instance-type", "Values": [instance_type]}]}
+            if token is not None:
+                params["NextToken"] = token
+            response = client.describe_instance_type_offerings(**params)
+            items = response.get("InstanceTypeOfferings")
+            if not isinstance(items, list) or any(
+                    not isinstance(item, dict) or item.get("InstanceType") != instance_type
+                    or item.get("LocationType") != "availability-zone"
+                    or not isinstance(item.get("Location"), str) or not item["Location"]
+                    for item in items):
+                raise ValueError("Instance type offerings response is incomplete.")
+            offerings.update(item["Location"] for item in items)
+            token = response.get("NextToken")
+            if token is None:
+                choices = sorted(available & offerings)
+                if not choices:
+                    raise ValueError("No compatible availability zone is available for this instance type.")
+                return choices[0]
+            if not isinstance(token, str) or not token or token in seen_tokens:
+                raise ValueError("Instance type offerings pagination is invalid.")
+            seen_tokens.add(token)
+        raise ValueError("Instance type offerings listing exceeded the page limit.")
+
     def launch(self, session, name: str, tags: dict[str, str], dependencies: dict[str, Dependency],
                image: dict, instance_type: str) -> InstanceReceipt:
         by_kind = {item.kind: item.resource_id for item in dependencies.values()}
@@ -342,16 +382,21 @@ class InstanceHandler(EC2ResourceHandler):
             expected = json.loads(identity)
         except (TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Instance creation identity is invalid.") from exc
-        if not isinstance(expected, dict) or expected.get("InstanceId") != resource_id:
+        if not isinstance(expected, dict) or expected.get("InstanceId") != resource_id or any(
+                not isinstance(expected.get(key), str) or not expected[key]
+                for key in ("VpcId", "SubnetId")):
             raise ValueError("Instance creation identity is invalid.")
         instance = self.instance(session, resource_id)
         launch_time = instance.get("LaunchTime")
+        terminated = isinstance(instance.get("State"), dict) and instance["State"].get("Name") == "terminated"
         if not isinstance(launch_time, datetime) or launch_time.utcoffset() is None or \
                 expected.get("LaunchTime") != launch_time.isoformat() or any(
                     expected.get(key) != instance.get(key)
-                    for key in ("ImageId", "ClientToken", "VpcId", "SubnetId")):
+                    for key in ("ImageId", "ClientToken")) or any(
+                    expected.get(key) != instance.get(key)
+                    for key in ("VpcId", "SubnetId") if not terminated or key in instance):
             raise ValueError("Instance creation identity changed.")
-        if not isinstance(instance.get("State"), dict) or instance["State"].get("Name") != "terminated":
+        if not terminated:
             return False, "instance termination not verified"
         interfaces = children.get("network_interfaces") if isinstance(children, dict) else None
         volumes = children.get("volumes") if isinstance(children, dict) else None

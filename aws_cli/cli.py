@@ -50,6 +50,8 @@ def create_parser() -> argparse.ArgumentParser:
             status_action = command.add_mutually_exclusive_group()
             status_action.add_argument("--refresh", action="store_true")
             status_action.add_argument("--recover", action="store_true")
+            command.add_argument("--rejected-launch-event",
+                                 help="CloudTrail event ID for explicit rejected-instance recovery")
     return parser
 
 
@@ -159,13 +161,25 @@ def run(args: argparse.Namespace) -> int:
         return 0
     root = Path("manifests")
     if args.command == "status":
+        if args.rejected_launch_event and (not args.recover or not args.run):
+            raise ValueError("Rejected launch reconciliation requires --run and --recover.")
         if args.recover:
             if not args.run:
                 raise ValueError("Recovery requires --run.")
             manifests.load(root, args.run)
+            if args.rejected_launch_event:
+                print("Launch reconciliation uses best-effort checks; unobserved resources may still exist.")
+                if not confirm("Accept this risk and inspect the rejected launch"):
+                    print("Cancelled.")
+                    return 0
             session = create_session(args.profile, args.region, args.env_file)
             with manifests.locked(root):
-                results, unresolved = executor.recover(session, root, args.run)
+                if args.rejected_launch_event:
+                    detail, unresolved = executor.reconcile_rejected_launch(
+                        session, root, args.run, args.rejected_launch_event)
+                    results = [detail]
+                else:
+                    results, unresolved = executor.recover(session, root, args.run)
             for result in results:
                 print(result)
             if not results:
@@ -190,6 +204,10 @@ def run(args: argparse.Namespace) -> int:
                         output += " (delete outcome unknown; manual investigation required)"
                 if resource["status"] == "DELETION_ASSUMED":
                     output += " (best-effort only; deletion unverified, charges may continue)"
+                if resource["status"] == "CANCELLED" and \
+                        isinstance(resource.get("launch_rejection"), dict) and \
+                        resource["launch_rejection"].get("best_effort") is True:
+                    output += " (rejected launch reconciled using best-effort absence checks)"
                 volume_deletion = resource["type"] == "ec2-volume" and resource["status"] in (
                     "DELETE_PENDING", "DELETION_ASSUMED")
                 if args.refresh and volume_deletion:
@@ -365,6 +383,10 @@ def run(args: argparse.Namespace) -> int:
     print(f"{args.command.capitalize()} preview: " + ", ".join(
         item["id"] or "<instance not launched>" for _, item in selected))
     for _, item in selected:
+        if args.command == "delete" and item["type"] == "ec2-instance" and \
+                isinstance(item.get("launch_rejection"), dict) and \
+                item["launch_rejection"].get("best_effort") is True:
+            print("Instance absence is best-effort; unobserved resources may still exist.")
         if item["type"] == "ec2-instance" and isinstance(item.get("children"), dict):
             print(f"  Generated children: {item['children']}")
             if args.command == "delete":

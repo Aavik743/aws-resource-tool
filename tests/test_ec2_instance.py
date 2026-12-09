@@ -69,6 +69,53 @@ class InstanceHandlerTests(unittest.TestCase):
         image = self.handler.image(self.session, "ami-test")
         return self.handler.launch(self.session, "aws-resource-test", self.tags, self.deps, image, "t3.micro")
 
+    def test_selects_standard_available_zone_offering_instance_type(self):
+        self.client.describe_availability_zones.return_value = {"AvailabilityZones": [
+            {"ZoneName": "us-east-1a", "RegionName": "us-east-1", "State": "available",
+             "ZoneType": "availability-zone", "OptInStatus": "opt-in-not-required"},
+            {"ZoneName": "us-east-1e", "RegionName": "us-east-1", "State": "available",
+             "ZoneType": "availability-zone", "OptInStatus": "opt-in-not-required"},
+        ]}
+        self.client.describe_instance_type_offerings.side_effect = [
+            {"InstanceTypeOfferings": [], "NextToken": "next"},
+            {"InstanceTypeOfferings": [
+                {"InstanceType": "t3.micro", "LocationType": "availability-zone", "Location": "us-east-1a"},
+            ]},
+        ]
+        self.assertEqual(self.handler.availability_zone(self.session, "t3.micro"), "us-east-1a")
+        self.assertEqual(self.client.describe_instance_type_offerings.call_args_list[1].kwargs["NextToken"], "next")
+
+    def test_unavailable_or_incomplete_offerings_fail_closed(self):
+        self.client.describe_availability_zones.return_value = {"AvailabilityZones": [
+            {"ZoneName": "us-east-1e", "RegionName": "us-east-1", "State": "available",
+             "ZoneType": "availability-zone", "OptInStatus": "opt-in-not-required"},
+        ]}
+        for responses in ([{"InstanceTypeOfferings": []}], [{}],
+                          [{"InstanceTypeOfferings": [], "NextToken": "same"},
+                           {"InstanceTypeOfferings": [], "NextToken": "same"}]):
+            with self.subTest(responses=responses):
+                self.client.describe_instance_type_offerings.side_effect = responses
+                with self.assertRaises(ValueError):
+                    self.handler.availability_zone(self.session, "t3.micro")
+        self.client.run_instances.assert_not_called()
+
+    def test_instance_offerings_request_matches_installed_botocore_model(self):
+        session = boto3.Session(aws_access_key_id="offline", aws_secret_access_key="offline",
+                                region_name="us-east-1")
+        client = self.handler.client(session)
+        with Stubber(client) as stub:
+            stub.add_response("describe_availability_zones", {"AvailabilityZones": [{
+                "ZoneName": "us-east-1a", "RegionName": "us-east-1", "State": "available",
+                "ZoneType": "availability-zone", "OptInStatus": "opt-in-not-required",
+            }]}, {})
+            stub.add_response("describe_instance_type_offerings", {"InstanceTypeOfferings": [{
+                "InstanceType": "t3.micro", "LocationType": "availability-zone", "Location": "us-east-1a",
+            }]}, {"LocationType": "availability-zone",
+                  "Filters": [{"Name": "instance-type", "Values": ["t3.micro"]}]})
+            with patch.object(self.handler, "client", return_value=client):
+                self.assertEqual(self.handler.availability_zone(session, "t3.micro"), "us-east-1a")
+            stub.assert_no_pending_responses()
+
     def test_launch_uses_approved_ebs_image_and_private_network(self):
         receipt = self.receipt()
         request = self.client.run_instances.call_args.kwargs
@@ -274,6 +321,8 @@ class InstanceHandlerTests(unittest.TestCase):
         children = self.handler.discover(self.session, receipt.resource_id, receipt.identity, self.tags,
                                          receipt.generated, Mock())
         self.instance["State"] = {"Name": "terminated"}
+        self.instance.pop("VpcId")
+        self.instance.pop("SubnetId")
         self.client.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
         self.client.list_volumes_in_recycle_bin.return_value = {"Volumes": []}
         self.client.describe_volumes.side_effect = ClientError(
@@ -283,6 +332,26 @@ class InstanceHandlerTests(unittest.TestCase):
         self.assertTrue(absent)
         self.assertIn("unverified", detail)
         self.assertEqual(self.client.list_volumes_in_recycle_bin.call_count, 2)
+
+    def test_termination_observation_still_checks_identity_when_network_fields_missing(self):
+        receipt = self.receipt()
+        children = self.handler.discover(self.session, receipt.resource_id, receipt.identity, self.tags,
+                                         receipt.generated, Mock())
+        self.client.describe_network_interfaces.reset_mock()
+        self.instance.pop("VpcId")
+        self.instance.pop("SubnetId")
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            self.handler.deletion_observation(self.session, receipt.resource_id, receipt.identity, children)
+        self.instance["State"] = {"Name": "terminated"}
+        for field in ("ImageId", "ClientToken"):
+            original = self.instance.pop(field)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "identity changed"):
+                self.handler.deletion_observation(self.session, receipt.resource_id, receipt.identity, children)
+            self.instance[field] = original
+        self.instance["VpcId"] = "vpc-other"
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            self.handler.deletion_observation(self.session, receipt.resource_id, receipt.identity, children)
+        self.client.describe_network_interfaces.assert_not_called()
 
     def test_termination_observation_rejects_pending_and_retained_children(self):
         receipt = self.receipt()
