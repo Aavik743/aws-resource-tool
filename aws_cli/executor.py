@@ -11,6 +11,10 @@ from .auth import caller_identity
 from .handlers.s3 import S3Handler
 from .handlers.sns import SNSHandler
 from .handlers.sqs import SQSHandler
+from .handlers.nat_gateway import NatGatewayHandler
+from .handlers.ec2_volume import VolumeHandler
+from .handlers.ec2_instance import InstanceHandler, InstanceReceipt
+from .handlers.public_network import PublicInternetGatewayHandler, PublicRouteTableHandler
 from .handlers.vpc import DhcpOptionsHandler
 from .models import CreateSpec, CreatedResource, Dependency
 from .safety import require_allowed_account
@@ -28,6 +32,8 @@ def guard(session) -> dict:
 
 
 def handler_for(kind: str):
+    if kind in registry.BLOCKED:
+        raise ValueError(f"Resource type {kind} is blocked: {registry.BLOCKED[kind]}")
     handler = registry.HANDLERS.get(kind)
     if handler is None:
         reason = registry.BLOCKED.get(kind, "Not implemented.")
@@ -73,7 +79,8 @@ def plan_for_types(kinds: list[str], edges: list[str]) -> list[CreateSpec]:
 
 
 def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
-           dry_run: bool = False, *, plan: list[CreateSpec] | None = None) -> str | None:
+           dry_run: bool = False, *, plan: list[CreateSpec] | None = None,
+           bundle: dict[str, str] | None = None) -> str | None:
     if not kinds:
         raise ValueError("Select at least one resource type.")
     if user_tags:
@@ -81,8 +88,22 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     ordered = ordered_plan(plan if plan is not None else plan_for_types(kinds, []))
     if Counter(item.kind for item in ordered) != Counter(kinds):
         raise ValueError("Creation plan must match the selected resources.")
+    instances = [item for item in ordered if item.kind == "ec2-instance"]
+    if instances:
+        if len(instances) != 1 or Counter(kinds) != Counter(
+                ["vpc", "subnet", "security-group", "ec2-instance"]) or \
+                not isinstance(bundle, dict) or set(bundle) != {"image_id", "instance_type"} or \
+                any(not isinstance(value, str) or not value for value in bundle.values()):
+            raise ValueError("One instance bundle requires an approved AMI and instance type.")
+        instance_spec = instances[0]
+        if set(instance_spec.dependencies) != {item.key for item in ordered if item is not instance_spec}:
+            raise ValueError("Instance bundle dependencies are incomplete.")
+    elif bundle is not None:
+        raise ValueError("AMI settings are only valid for an instance bundle.")
     plan_by_key = {item.key: item for item in ordered}
     for kind in kinds:
+        if kind in registry.BLOCKED:
+            raise ValueError(f"Resource type {kind} is blocked: {registry.BLOCKED[kind]}")
         handler_for(kind)
     for item in ordered:
         validate = getattr(handler_for(item.kind), "validate_plan_dependencies", None)
@@ -92,6 +113,7 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     print(f"Account: {identity['Account']}\nARN: {identity['Arn']}\nRegion: {session.region_name}")
     if dry_run:
         return None
+    image = handler_for("ec2-instance").image(session, bundle["image_id"]) if instances else None
     run_id = str(uuid.uuid4())
     owner = {"team": "omnitrix", "managed-by": "aws-resource-tool",
              "created-by": getpass.getuser(), "run-id": run_id}
@@ -99,12 +121,20 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 "region": session.region_name, "caller_arn": identity["Arn"],
                 "created_at": now(), "resources": []}
     for item in ordered:
-        manifest["resources"].append({
+        record = {
             "key": item.key, "id": None, "name": f"aws-resource-{uuid.uuid4()}",
             "type": item.kind, "status": "PLANNED", "created": False,
             "dependencies": list(item.dependencies), "ownership_tags": owner.copy(),
             "created_at": now(),
-        })
+        }
+        if instances:
+            if item is instance_spec:
+                record["bundle_config"] = bundle.copy()
+                record["best_effort_child_ownership"] = True
+                record["best_effort_child_cleanup"] = True
+            else:
+                record["managed_parent"] = instance_spec.key
+        manifest["resources"].append(record)
     manifests.save(root, manifest)
     print(f"Run ID: {run_id}")
     by_key = {record["key"]: record for record in manifest["resources"]}
@@ -119,8 +149,12 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         record["status"] = "CREATING"
         manifests.save(root, manifest)
         handler = handler_for(record["type"])
-        receipt = handler.create(session, record["name"], {**user_tags, **owner}, dependencies)
-        if not isinstance(receipt, CreatedResource) or \
+        if isinstance(handler, InstanceHandler):
+            receipt = handler.launch(session, record["name"], {**user_tags, **owner}, dependencies,
+                                     image, bundle["instance_type"])
+        else:
+            receipt = handler.create(session, record["name"], {**user_tags, **owner}, dependencies)
+        if not isinstance(receipt, (CreatedResource, InstanceReceipt)) or \
                 not isinstance(receipt.resource_id, str) or not receipt.resource_id:
             raise ValueError("Create returned no reliable identity; outcome remains uncertain.")
         if any(other["id"] == receipt.resource_id for other in manifest["resources"] if other is not record):
@@ -133,9 +167,36 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             record["creation_identity"] = receipt.identity
         record["created"] = valid_identity
         record["status"] = "UNVERIFIED"
+        if isinstance(receipt, InstanceReceipt):
+            record["launch_children"] = receipt.generated
         manifests.save(root, manifest)
         if not valid_identity:
             raise ValueError("Create returned an ID without creation evidence; manual investigation required.")
+        if isinstance(handler, InstanceHandler):
+            discover_instance(session, root, manifest, record, handler)
+        if isinstance(handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)):
+            verify(session, manifest, record, statuses=("UNVERIFIED",), initializing=True)
+            for key in record["dependencies"]:
+                verify(session, manifest, by_key[key])
+
+            def checkpoint(status: str, new_identity: str | None = None) -> None:
+                guard(session)
+                if status.endswith("_PENDING"):
+                    actual = handler.read_tags(session, record["id"])
+                    if any(actual.get(key) != value for key, value in record["ownership_tags"].items()):
+                        raise ValueError("Ownership changed during public-network initialization.")
+                    for key in record["dependencies"]:
+                        verify(session, manifest, by_key[key])
+                if new_identity is not None:
+                    record["creation_identity"] = new_identity
+                record["status"] = status
+                manifests.save(root, manifest)
+
+            handler.initialize_public(session, record["id"], record["creation_identity"],
+                                      dependencies, checkpoint)
+            record["initialized"] = True
+            record["status"] = "UNVERIFIED"
+            manifests.save(root, manifest)
         initialize = getattr(handler, "initialize", None)
         if initialize is not None:
             guard(session)
@@ -163,12 +224,42 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             handler.initialize_tags(session, record["id"], record["creation_identity"],
                                     {**user_tags, **owner})
         verify(session, manifest, record, statuses=("UNVERIFIED",))
+        if isinstance(handler, VolumeHandler):
+            state = handler.state(session, record["id"])
+            if state != "available":
+                raise ValueError(f"EBS volume provisioning is {state}; use status --recover.")
+        if isinstance(handler, NatGatewayHandler):
+            state = handler.state(session, record["id"])
+            if state == "failed":
+                record["status"] = "FAILED"
+                manifests.save(root, manifest)
+                raise ValueError("NAT gateway provisioning failed; delete the tracked run.")
+            if state != "available":
+                raise ValueError("NAT gateway provisioning is pending; use status --recover.")
         record["status"] = "ACTIVE"
         manifests.save(root, manifest)
     return run_id
 
 
-def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...] = ("ACTIVE",)):
+def discover_instance(session, root: Path, manifest: dict, resource: dict,
+                      handler: InstanceHandler) -> None:
+    if resource.get("best_effort_child_ownership") is not True:
+        raise ValueError("Instance child ownership acceptance is missing.")
+    verify(session, manifest, resource, statuses=("UNVERIFIED",))
+
+    def checkpoint(children: dict) -> None:
+        resource["observed_children"] = children
+        manifests.save(root, manifest)
+
+    children = handler.discover(session, resource["id"], resource["creation_identity"],
+                                resource["ownership_tags"], resource["launch_children"],
+                                checkpoint, allow_missing_receipt=True)
+    resource["children"] = children
+    manifests.save(root, manifest)
+
+
+def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...] = ("ACTIVE",),
+           initializing: bool = False):
     if manifest.get("account") != guard(session).get("Account"):
         raise ValueError("Manifest account does not match the caller.")
     if manifest.get("region") != session.region_name:
@@ -186,12 +277,166 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
     handler = handler_for(resource["type"])
     if not handler.exists(session, resource["id"]):
         raise ValueError("Tracked resource was not found; ownership could not be verified.")
-    if not handler.matches_identity(session, resource["id"], resource["creation_identity"]):
+    if resource["status"] == "CLEANUP_READY" or (
+            resource["status"] == "DELETE_PENDING" and resource.get("public_cleanup_prepared") is True):
+        if not isinstance(handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)):
+            raise ValueError("Partial cleanup state is invalid for this resource.")
+        if isinstance(handler, PublicRouteTableHandler):
+            matcher = lambda session, resource_id, identity: handler.matches_cleanup_identity(
+                session, resource_id, identity, resource.get("cleanup_route_acknowledged") is True,
+                resource.get("cleanup_disassociation_acknowledged") is True
+            )
+        else:
+            matcher = handler.matches_cleanup_identity
+    else:
+        matcher = handler.matches_creation_identity if initializing else handler.matches_identity
+    if not matcher(session, resource["id"], resource["creation_identity"]):
         raise ValueError("Tracked resource identity has changed.")
     actual = handler.read_tags(session, resource["id"])
     if any(actual.get(k) != v for k, v in owner.items()):
         raise ValueError("Resource ownership could not be verified.")
     return handler
+
+
+def public_cleanup_ready(session, root: Path, manifest: dict, resource: dict) -> None:
+    candidate = dict(resource)
+    if candidate["status"] == "PUBLIC_DISASSOC_ACK":
+        candidate["cleanup_route_acknowledged"] = True
+        candidate["cleanup_disassociation_acknowledged"] = True
+    elif candidate["status"] != "PUBLIC_DETACH_ACK":
+        raise ValueError("Public-network cleanup acknowledgement is invalid.")
+    candidate["status"] = "CLEANUP_READY"
+    verify(session, manifest, candidate, statuses=("CLEANUP_READY",))
+    resource.update(candidate)
+    manifests.save(root, manifest)
+
+
+def observe_volume_deletion(session, root: Path, manifest: dict, resource: dict,
+                            handler: VolumeHandler) -> tuple[str, bool]:
+    """Record spaced absence observations without claiming verified deletion."""
+    absent, detail = handler.deletion_observation(session, resource["id"], resource["creation_identity"])
+    if not absent:
+        resource["status"] = "DELETE_PENDING"
+        resource.pop("absence_first_at", None)
+        resource.pop("absence_last_at", None)
+        resource.pop("absence_observations", None)
+        manifests.save(root, manifest)
+        return detail, True
+    observed_at = datetime.fromisoformat(now())
+    first_value = resource.get("absence_first_at")
+    last_value = resource.get("absence_last_at")
+    count = resource.get("absence_observations", 0)
+    if first_value is None and last_value is None and count == 0:
+        first = observed_at
+        last = observed_at
+        count = 1
+    else:
+        if not isinstance(first_value, str) or not isinstance(last_value, str) or \
+                not isinstance(count, int) or count < 1:
+            raise ValueError("Invalid volume deletion observation checkpoint.")
+        first = datetime.fromisoformat(first_value)
+        last = datetime.fromisoformat(last_value)
+        if first.utcoffset() is None or last.utcoffset() is None or \
+                observed_at < last or last < first:
+            raise ValueError("Invalid volume deletion observation timestamps.")
+        if (observed_at - last).total_seconds() >= 60:
+            last = observed_at
+            count += 1
+    resource["absence_first_at"] = first.isoformat()
+    resource["absence_last_at"] = last.isoformat()
+    resource["absence_observations"] = count
+    if count >= 3 and (last - first).total_seconds() >= 120:
+        resource["status"] = "DELETION_ASSUMED"
+        detail = "best-effort absence observed; deletion remains unverified and charges may continue"
+    else:
+        detail = f"{detail}; {count}/3 spaced observations recorded"
+    manifests.save(root, manifest)
+    return detail, True
+
+
+def check_instance_children(session, root: Path, manifest: dict, resource: dict,
+                            handler: InstanceHandler) -> None:
+    children = resource.get("children")
+    if not isinstance(children, dict) or resource.get("best_effort_child_ownership") is not True:
+        raise ValueError("Instance child ownership evidence is missing.")
+
+    def checkpoint(observed: dict) -> None:
+        resource["observed_children"] = observed
+        manifests.save(root, manifest)
+
+    observed = handler.discover(session, resource["id"], resource["creation_identity"],
+                                resource["ownership_tags"], resource["launch_children"],
+                                checkpoint, allow_missing_receipt=True)
+    if any(observed.get(key) != children.get(key) for key in
+           ("network_interfaces", "volumes", "network_interface_delete_on_termination",
+            "missing_receipt_evidence")):
+        raise ValueError("Instance generated children changed.")
+
+
+def instance_tags_match(session, resource: dict, handler: InstanceHandler,
+                        changes: dict[str, str | None]) -> bool:
+    all_tags = [handler.read_tags(session, resource["id"])]
+    all_tags.extend(handler.child_tags(session, resource["children"]).values())
+    return all(
+        all((key not in actual if value is None else actual.get(key) == value)
+            for key, value in changes.items()) and
+        all(actual.get(key) == value for key, value in resource["ownership_tags"].items())
+        for actual in all_tags
+    )
+
+
+def observe_instance_deletion(session, root: Path, manifest: dict, resource: dict,
+                              handler: InstanceHandler) -> str:
+    if resource.get("best_effort_child_cleanup") is not True:
+        raise ValueError("Instance child cleanup acceptance is missing.")
+    absent, detail = handler.deletion_observation(
+        session, resource["id"], resource["creation_identity"], resource.get("children"))
+    if not absent:
+        resource["status"] = "DELETE_PENDING"
+        for key in ("absence_first_at", "absence_last_at", "absence_observations"):
+            resource.pop(key, None)
+        manifests.save(root, manifest)
+        return detail
+    observed_at = datetime.fromisoformat(now())
+    first_value, last_value = resource.get("absence_first_at"), resource.get("absence_last_at")
+    count = resource.get("absence_observations", 0)
+    if first_value is None and last_value is None and count == 0:
+        first = last = observed_at
+        count = 1
+    else:
+        if not isinstance(first_value, str) or not isinstance(last_value, str) or \
+                not isinstance(count, int) or count < 1:
+            raise ValueError("Invalid instance deletion observation checkpoint.")
+        first, last = datetime.fromisoformat(first_value), datetime.fromisoformat(last_value)
+        if first.utcoffset() is None or last.utcoffset() is None or observed_at < last or last < first:
+            raise ValueError("Invalid instance deletion observation timestamps.")
+        if (observed_at - last).total_seconds() >= 60:
+            last, count = observed_at, count + 1
+    resource.update(absence_first_at=first.isoformat(), absence_last_at=last.isoformat(),
+                    absence_observations=count)
+    if count >= 3 and (last - first).total_seconds() >= 120:
+        resource["status"] = "DELETION_ASSUMED"
+        detail = "instance terminated; child absence unverified, network cleanup permitted"
+    else:
+        detail = f"{detail}; {count}/3 spaced observations recorded"
+    manifests.save(root, manifest)
+    return detail
+
+
+def instance_cleanup_ready(resource: dict) -> bool:
+    if resource.get("type") != "ec2-instance" or resource.get("status") != "DELETION_ASSUMED" or \
+            resource.get("best_effort_child_cleanup") is not True or resource.get("created") is not True or \
+            resource.get("delete_verified") is not True or resource.get("delete_acknowledged") is not True or \
+            not isinstance(resource.get("children"), dict) or \
+            not isinstance(resource.get("absence_observations"), int) or resource["absence_observations"] < 3:
+        return False
+    try:
+        first = datetime.fromisoformat(resource["absence_first_at"])
+        last = datetime.fromisoformat(resource["absence_last_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return first.utcoffset() is not None and last.utcoffset() is not None and \
+        (last - first).total_seconds() >= 120
 
 
 def change(session, root: Path, manifest: dict, resources: list[dict],
@@ -213,6 +458,33 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
     if any(item not in tracked for item in ids):
         raise ValueError("A selected resource is not uniquely tracked.")
     resources = [tracked[item] for item in ids]
+    by_key = {resource.get("key", resource["id"]): resource for resource in manifest["resources"]}
+    selected_keys = {resource.get("key", resource["id"]) for resource in resources}
+    for resource in resources:
+        parent_key = resource.get("managed_parent")
+        if parent_key:
+            parent = by_key.get(parent_key)
+            if parent is None:
+                raise ValueError("Managed parent is missing.")
+            if parent["status"] not in ("CANCELLED", "DELETED", "DELETION_ASSUMED") and \
+                    parent_key not in selected_keys:
+                raise ValueError("Managed children cannot be selected independently.")
+            if parent["status"] in ("CANCELLED", "DELETED"):
+                siblings = {item["key"] for item in manifest["resources"]
+                            if item.get("managed_parent") == parent_key and
+                            item["status"] not in ("DELETED", "CANCELLED")}
+                if operation != "delete" or not siblings <= selected_keys:
+                    raise ValueError("Instance network cleanup requires the whole managed group.")
+            if parent["status"] == "DELETION_ASSUMED":
+                siblings = {item["key"] for item in manifest["resources"]
+                            if item.get("managed_parent") == parent_key and item["status"] != "DELETED"}
+                if operation != "delete" or not siblings <= selected_keys or not instance_cleanup_ready(parent):
+                    raise ValueError("Instance network cleanup requires the whole managed group.")
+        elif resource["type"] == "ec2-instance":
+            siblings = {item["key"] for item in manifest["resources"]
+                        if item.get("managed_parent") == resource["key"] and item["status"] != "DELETED"}
+            if not siblings <= selected_keys:
+                raise ValueError("Instance operations require the whole managed group.")
     if operation == "delete":
         key_for = lambda resource: resource.get("key", resource["id"])
         all_keys = {key_for(resource) for resource in manifest["resources"]}
@@ -221,7 +493,9 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             raise ValueError("Manifest dependency is missing.")
         selected = {key_for(resource) for resource in resources}
         for resource in manifest["resources"]:
-            if resource.get("status") not in ("DELETED", "CANCELLED") and key_for(resource) not in selected and \
+            assumed_instance = instance_cleanup_ready(resource)
+            if resource.get("status") not in ("DELETED", "CANCELLED") and not assumed_instance and \
+                    key_for(resource) not in selected and \
                     selected.intersection(resource.get("dependencies", [])):
                 raise ValueError("An active dependent resource was not selected.")
         ordered = []
@@ -237,18 +511,37 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                 ordered.append(resource)
                 remaining.remove(resource)
         resources = ordered
-    handlers = [verify(session, manifest, resource) for resource in resources]
+    statuses = ("ACTIVE", "FAILED", "CLEANUP_READY") if operation == "delete" else ("ACTIVE",)
+    handlers = [verify(session, manifest, resource, statuses=statuses) for resource in resources]
     if dry_run:
         return
     for resource, handler in zip(resources, handlers):
         guard(session)
-        verify(session, manifest, resource)
+        verify(session, manifest, resource, statuses=statuses)
+        if operation == "delete" and resource.get("managed_parent"):
+            parent = by_key[resource["managed_parent"]]
+            if parent["status"] == "DELETION_ASSUMED":
+                instance_handler = registry.HANDLERS.get("ec2-instance")
+                if not instance_cleanup_ready(parent) or not isinstance(instance_handler, InstanceHandler):
+                    raise ValueError("Instance cleanup evidence is invalid.")
+                detail = observe_instance_deletion(session, root, manifest, parent, instance_handler)
+                if not instance_cleanup_ready(parent):
+                    raise ValueError(f"Instance child cleanup is pending: {detail}")
         if operation == "tag":
             assert changes is not None
+            if isinstance(handler, InstanceHandler):
+                check_instance_children(session, root, manifest, resource, handler)
             resource["status"] = "TAG_PENDING"
             resource["pending_tags"] = changes
             manifests.save(root, manifest)
             handler.update_tags(session, resource["id"], changes)
+            if isinstance(handler, InstanceHandler):
+                for child_id in handler.child_tags(session, resource["children"]):
+                    guard(session)
+                    handler.update_tags(session, child_id, changes)
+                check_instance_children(session, root, manifest, resource, handler)
+                if not instance_tags_match(session, resource, handler, changes):
+                    raise ValueError("Instance child tag readback did not match the requested changes.")
             actual = handler.read_tags(session, resource["id"])
             if any((key in actual if value is None else actual.get(key) != value)
                    for key, value in changes.items()):
@@ -259,6 +552,23 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             del resource["pending_tags"]
             manifests.save(root, manifest)
         else:
+            partial_public = resource["status"] == "CLEANUP_READY"
+            if isinstance(handler, InstanceHandler):
+                check_instance_children(session, root, manifest, resource, handler)
+                resource["status"] = "DELETE_PENDING"
+                resource["delete_verified"] = True
+                manifests.save(root, manifest)
+
+                def checkpoint(children: dict) -> None:
+                    resource["observed_children"] = children
+                    manifests.save(root, manifest)
+
+                handler.terminate(session, resource["id"], resource["creation_identity"],
+                                  resource["ownership_tags"], resource["launch_children"],
+                                  resource["children"], checkpoint, allow_missing_receipt=True)
+                resource["delete_acknowledged"] = True
+                manifests.save(root, manifest)
+                raise ValueError("Instance termination is pending; use status --recover.")
             if isinstance(handler, DhcpOptionsHandler):
                 by_key = {item.get("key", item["id"]): item for item in manifest["resources"]}
                 for key in resource["dependencies"]:
@@ -271,12 +581,35 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                 handler.restore(session, resource["id"], resource["creation_identity"], dependencies)
                 resource["restored"] = True
                 manifests.save(root, manifest)
+            if isinstance(handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)) and not partial_public:
+                def checkpoint(status: str) -> None:
+                    guard(session)
+                    resource["status"] = status
+                    manifests.save(root, manifest)
+
+                handler.prepare_delete(session, resource["id"], resource["creation_identity"], checkpoint)
+                public_cleanup_ready(session, root, manifest, resource)
+                partial_public = True
+            if partial_public:
+                verify(session, manifest, resource, statuses=("CLEANUP_READY",))
+                resource["public_cleanup_prepared"] = True
             resource["status"] = "DELETE_PENDING"
             resource["delete_verified"] = True
             manifests.save(root, manifest)
-            handler.delete(session, resource["id"])
+            if partial_public:
+                if isinstance(handler, PublicRouteTableHandler):
+                    handler.delete_partial(session, resource["id"], resource["creation_identity"],
+                                           resource.get("cleanup_route_acknowledged") is True,
+                                           resource.get("cleanup_disassociation_acknowledged") is True)
+                else:
+                    handler.delete_partial(session, resource["id"], resource["creation_identity"])
+            else:
+                handler.delete(session, resource["id"])
             resource["delete_acknowledged"] = True
             manifests.save(root, manifest)
+            if isinstance(handler, VolumeHandler):
+                detail, _ = observe_volume_deletion(session, root, manifest, resource, handler)
+                raise ValueError(f"Deletion is pending: {detail}")
             if not handler.exists(session, resource["id"]):
                 resource["status"] = "DELETED"
                 resource["deleted_at"] = now()
@@ -304,6 +637,40 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
         elif status == "CREATING":
             results.append(f"{label}: uncertain creation; manual investigation required")
             unresolved = True
+        elif status in ("PUBLIC_ATTACH_ACK", "PUBLIC_ASSOC_ACK"):
+            if any(dep not in by_key or by_key[dep]["status"] != "ACTIVE"
+                   for dep in resource["dependencies"]):
+                results.append(f"{label}: public-network prerequisite not verified")
+                unresolved = True
+                continue
+            for key in resource["dependencies"]:
+                verify(session, manifest, by_key[key])
+            verify(session, manifest, resource, statuses=(status,))
+            resource["initialized"] = True
+            resource["status"] = "ACTIVE"
+            manifests.save(root, manifest)
+            results.append(f"{label}: public-network initialization verified")
+        elif status in ("PUBLIC_ATTACH_PENDING", "PUBLIC_ROUTE_PENDING", "PUBLIC_ASSOC_PENDING",
+                        "PUBLIC_DETACH_PENDING", "PUBLIC_DISASSOC_PENDING"):
+            results.append(f"{label}: public-network mutation outcome requires manual investigation")
+            unresolved = True
+        elif status in ("PUBLIC_DETACH_ACK", "PUBLIC_DISASSOC_ACK"):
+            expected_kind = "public-internet-gateway" if status == "PUBLIC_DETACH_ACK" else "public-route-table"
+            if resource["type"] != expected_kind or any(
+                    dep not in by_key or by_key[dep]["status"] != "ACTIVE"
+                    for dep in resource["dependencies"]):
+                results.append(f"{label}: public-network cleanup prerequisite or state invalid")
+                unresolved = True
+                continue
+            for key in resource["dependencies"]:
+                verify(session, manifest, by_key[key])
+            try:
+                public_cleanup_ready(session, root, manifest, resource)
+            except ValueError:
+                results.append(f"{label}: public-network cleanup state unverified; manual investigation required")
+                unresolved = True
+                continue
+            results.append(f"{label}: public-network cleanup verified; ready for deletion")
         elif status in ("ASSOCIATE_PENDING", "RESTORE_PENDING"):
             if resource["type"] != "dhcp-options" or any(
                     dep not in by_key or by_key[dep]["status"] != "ACTIVE"
@@ -328,13 +695,32 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
             resource["status"] = "ACTIVE"
             manifests.save(root, manifest)
             results.append(f"{label}: DHCP association verified; resource active")
-        elif status in ("UNVERIFIED", "TAG_PENDING"):
+        elif status in ("UNVERIFIED", "PUBLIC_ROUTE_ACK", "TAG_PENDING"):
             if any(dep not in by_key or by_key[dep]["status"] != "ACTIVE"
                    for dep in resource["dependencies"]):
                 results.append(f"{label}: prerequisite not verified")
                 unresolved = True
                 continue
             handler = handler_for(resource["type"])
+            if status == "UNVERIFIED" and isinstance(handler, InstanceHandler):
+                discover_instance(session, root, manifest, resource, handler)
+            if status in ("UNVERIFIED", "PUBLIC_ROUTE_ACK") and isinstance(
+                    handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)) and \
+                    not resource.get("initialized"):
+                resource["status"] = "CLEANUP_READY"
+                if status == "PUBLIC_ROUTE_ACK":
+                    resource["cleanup_route_acknowledged"] = True
+                try:
+                    verify(session, manifest, resource, statuses=("CLEANUP_READY",))
+                except ValueError:
+                    resource["status"] = status
+                    resource.pop("cleanup_route_acknowledged", None)
+                    results.append(f"{label}: partial public-network identity unverified; manual investigation required")
+                    unresolved = True
+                    continue
+                manifests.save(root, manifest)
+                results.append(f"{label}: partial public network verified for cleanup")
+                continue
             initialize = getattr(handler, "initialize", None)
             if status == "UNVERIFIED" and initialize is not None:
                 if resource.get("created") is not True or not resource.get("id") or \
@@ -358,12 +744,39 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 resource["status"] = "UNVERIFIED"
                 manifests.save(root, manifest)
             handler = verify(session, manifest, resource, statuses=(status,))
+            if status == "UNVERIFIED" and isinstance(handler, VolumeHandler):
+                state = handler.state(session, resource["id"])
+                if state != "available":
+                    results.append(f"{label}: EBS volume state {state}; provisioning unverified")
+                    unresolved = True
+                    continue
+            if status == "UNVERIFIED" and isinstance(handler, NatGatewayHandler):
+                state = handler.state(session, resource["id"])
+                if state == "pending":
+                    results.append(f"{label}: NAT gateway provisioning still pending")
+                    unresolved = True
+                    continue
+                if state == "failed":
+                    resource["status"] = "FAILED"
+                    manifests.save(root, manifest)
+                    results.append(f"{label}: NAT gateway failed; delete the tracked run")
+                    continue
+                if state != "available":
+                    results.append(f"{label}: NAT gateway state requires manual investigation")
+                    unresolved = True
+                    continue
             if status == "TAG_PENDING":
                 changes = resource.get("pending_tags")
                 if not isinstance(changes, dict) or not changes:
                     results.append(f"{label}: tag outcome unknown; manual investigation required")
                     unresolved = True
                     continue
+                if isinstance(handler, InstanceHandler):
+                    check_instance_children(session, root, manifest, resource, handler)
+                    if not instance_tags_match(session, resource, handler, changes):
+                        results.append(f"{label}: instance child tags unverified; manual investigation required")
+                        unresolved = True
+                        continue
                 actual = handler.read_tags(session, resource["id"])
                 if any((key in actual if value is None else actual.get(key) != value)
                        for key, value in changes.items()):
@@ -380,14 +793,43 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 results.append(f"{label}: deletion evidence missing; manual investigation required")
                 unresolved = True
                 continue
+            if resource["type"] == "ec2-instance":
+                handler = registry.HANDLERS.get("ec2-instance")
+                if not isinstance(handler, InstanceHandler):
+                    raise ValueError("Instance recovery handler is unavailable.")
+                if resource.get("delete_acknowledged") is not True:
+                    results.append(f"{label}: termination outcome unknown; manual investigation required")
+                else:
+                    results.append(f"{label}: {observe_instance_deletion(session, root, manifest, resource, handler)}")
+                unresolved = True
+                continue
+            if resource["type"] == "ec2-volume":
+                handler = registry.HANDLERS.get("ec2-volume")
+                if not isinstance(handler, VolumeHandler):
+                    raise ValueError("Volume recovery handler is unavailable.")
+                if resource.get("delete_acknowledged") is not True:
+                    results.append(f"{label}: deletion outcome unknown; manual investigation required")
+                else:
+                    observation, _ = observe_volume_deletion(session, root, manifest, resource, handler)
+                    results.append(f"{label}: {observation}")
+                unresolved = True
+                continue
             handler = handler_for(resource["type"])
-            if resource["type"] in ("dynamodb", "ecr", "s3", "sqs", "sns", "iam-policy", "dhcp-options") and \
+            if resource["type"] in ("dynamodb", "ecr", "s3", "sqs", "sns", "iam-policy",
+                                     "dhcp-options", "eip", "nat-gateway", "ec2-volume",
+                                     "public-internet-gateway", "public-route-table") and \
                     resource.get("delete_acknowledged") is not True:
                 results.append(f"{label}: deletion outcome unknown; manual investigation required")
                 unresolved = True
                 continue
+            if isinstance(handler, NatGatewayHandler) and not handler.matches_generation(
+                    session, resource["id"], resource["creation_identity"]):
+                results.append(f"{label}: NAT gateway identity is unverified")
+                unresolved = True
+                continue
             if handler.exists(session, resource["id"]):
-                verify(session, manifest, resource, statuses=("DELETE_PENDING",))
+                if not isinstance(handler, NatGatewayHandler):
+                    verify(session, manifest, resource, statuses=("DELETE_PENDING",))
                 results.append(f"{label}: deletion still pending")
                 unresolved = True
             else:
@@ -395,7 +837,29 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 resource["deleted_at"] = now()
                 manifests.save(root, manifest)
                 results.append(f"{label}: confirmed deleted")
-        elif status not in ("ACTIVE", "DELETED", "CANCELLED"):
+        elif status == "DELETION_ASSUMED" and resource["type"] == "ec2-instance":
+            handler = registry.HANDLERS.get("ec2-instance")
+            if not isinstance(handler, InstanceHandler) or resource.get("created") is not True or \
+                    not resource.get("creation_identity") or resource.get("delete_verified") is not True or \
+                    resource.get("delete_acknowledged") is not True:
+                results.append(f"{label}: termination evidence missing; manual investigation required")
+            else:
+                results.append(f"{label}: {observe_instance_deletion(session, root, manifest, resource, handler)}")
+            unresolved = True
+        elif status == "DELETION_ASSUMED" and resource["type"] == "ec2-volume":
+            handler = registry.HANDLERS.get("ec2-volume")
+            if not isinstance(handler, VolumeHandler) or resource.get("created") is not True or \
+                    not resource.get("creation_identity") or resource.get("delete_verified") is not True or \
+                    resource.get("delete_acknowledged") is not True:
+                results.append(f"{label}: deletion evidence missing; manual investigation required")
+            else:
+                observation, _ = observe_volume_deletion(session, root, manifest, resource, handler)
+                results.append(f"{label}: {observation}")
+            unresolved = True
+        elif status == "DELETION_ASSUMED":
+            results.append(f"{label}: best-effort deletion assumed; absence unverified")
+            unresolved = True
+        elif status not in ("ACTIVE", "FAILED", "CLEANUP_READY", "DELETED", "CANCELLED"):
             results.append(f"{label}: unknown state; manual investigation required")
             unresolved = True
     return results, unresolved

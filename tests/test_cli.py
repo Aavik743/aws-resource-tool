@@ -3,7 +3,7 @@
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -98,6 +98,50 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"iam get-policy --policy-arn {arn}", output.getvalue())
         self.assertIn("eventually consistent", output.getvalue())
 
+    def test_status_prints_volume_and_recycle_bin_checks(self):
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+            {"type": "ec2-volume", "id": "vol-0123456789abcdef0", "status": "DELETE_PENDING"}]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), redirect_stdout(output):
+            self.assertEqual(main(["status"]), 0)
+        self.assertIn("ec2 describe-volumes --volume-ids vol-0123456789abcdef0", output.getvalue())
+        self.assertIn("ec2 list-volumes-in-recycle-bin --volume-ids vol-0123456789abcdef0",
+                      output.getvalue())
+        self.assertIn("not proof of permanent deletion", output.getvalue())
+
+    def test_assumed_volume_deletion_is_explicitly_unverified(self):
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1", "resources": [
+            {"type": "ec2-volume", "id": "vol-0123456789abcdef0", "status": "DELETION_ASSUMED"}]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), redirect_stdout(output):
+            self.assertEqual(main(["status"]), 0)
+        self.assertIn("best-effort only; deletion unverified, charges may continue", output.getvalue())
+
+    def test_refresh_pending_volume_reports_retention_without_assuming_absence(self):
+        session = Mock(region_name="us-east-1")
+        resource = {"type": "ec2-volume", "id": "vol-0123456789abcdef0",
+                    "status": "DELETE_PENDING", "creation_identity": "identity"}
+        run = {"run_id": "run", "account": "325880643273", "region": "us-east-1",
+               "resources": [resource]}
+        handler = Mock()
+        handler.deletion_observation.return_value = (False, "Recycle Bin record found")
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), \
+                patch("aws_cli.cli.create_session", return_value=session), \
+                patch("aws_cli.cli.caller_identity", return_value={"Account": "325880643273"}), \
+                patch("aws_cli.cli.executor.handler_for", return_value=handler), redirect_stdout(output):
+            self.assertEqual(main(["status", "--refresh"]), 0)
+        self.assertIn("Recycle Bin record found", output.getvalue())
+        self.assertNotIn("AWS_ABSENT", output.getvalue())
+        handler.deletion_observation.assert_called_once_with(session, resource["id"], "identity")
+        handler.exists.assert_not_called()
+
+    def test_volume_manual_checks_refuse_unsafe_id(self):
+        from aws_cli.cli import deletion_check_commands
+        manifest = {"account": "325880643273", "region": "us-east-1"}
+        lines = deletion_check_commands(manifest, {"type": "ec2-volume", "id": "vol-01234567;danger"})
+        self.assertIn("invalid EBS volume ID", lines[0])
+
     def test_flags_and_status_fail_closed(self):
         for args in (["tag", "--run", "x"], ["delete", "--run", "x"]):
             with self.subTest(args=args), patch("aws_cli.cli.create_session") as session, \
@@ -113,6 +157,95 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(["create", "--types", kind, "--yes"]), 1)
                 self.assertIn("blocked", error.getvalue())
                 session.assert_not_called()
+
+    def test_instance_bundle_preview_requires_approved_inputs_and_expands_dependencies(self):
+        blocked = {key: value for key, value in registry.BLOCKED.items() if key != "ec2-instance"}
+        output = io.StringIO()
+        with patch.dict(registry.BLOCKED, blocked, clear=True), \
+                patch("aws_cli.cli.create_session") as session, \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.executor.create", return_value=None) as create, redirect_stdout(output):
+            code = main(["create", "--types", "ec2-instance", "--ami-id", "ami-0123456789abcdef0",
+                         "--instance-type", "t3.micro", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("vpc, subnet, security-group, ec2-instance", output.getvalue())
+        self.assertEqual(create.call_args.kwargs["bundle"],
+                         {"image_id": "ami-0123456789abcdef0", "instance_type": "t3.micro"})
+        self.assertEqual(create.call_args.args[2], ["vpc", "subnet", "security-group", "ec2-instance"])
+        session.assert_called_once()
+
+    def test_instance_bundle_requires_explicit_risk_acceptance_even_with_yes(self):
+        blocked = {key: value for key, value in registry.BLOCKED.items() if key != "ec2-instance"}
+        with patch.dict(registry.BLOCKED, blocked, clear=True), \
+                patch("builtins.input", return_value="n"), \
+                patch("aws_cli.cli.create_session") as session, redirect_stdout(io.StringIO()):
+            code = main(["create", "--types", "ec2-instance", "--ami-id", "ami-0123456789abcdef0",
+                         "--instance-type", "t3.micro", "--yes"])
+        self.assertEqual(code, 0)
+        session.assert_not_called()
+
+    def test_instance_dry_run_validates_real_executor_plan_without_mutations(self):
+        session = Mock(region_name="us-east-1")
+        output = io.StringIO()
+        with patch("aws_cli.cli.create_session", return_value=session), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.executor.guard", return_value={"Account": "325880643273", "Arn": "test"}), \
+                redirect_stdout(output):
+            code = main(["create", "--types", "ec2-instance", "--ami-id", "ami-0123456789abcdef0",
+                         "--instance-type", "t3.micro", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("Dry run; no resources created.", output.getvalue())
+        session.client.assert_not_called()
+
+    def test_instance_bundle_rejects_missing_ami_before_authentication(self):
+        blocked = {key: value for key, value in registry.BLOCKED.items() if key != "ec2-instance"}
+        with patch.dict(registry.BLOCKED, blocked, clear=True), \
+                patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["create", "--types", "ec2-instance", "--instance-type", "t3.micro"]), 1)
+        session.assert_not_called()
+
+    def test_instance_cleanup_preview_selects_all_network_children(self):
+        parent = {"key": "parent", "type": "ec2-instance", "id": "i-1", "status": "DELETION_ASSUMED",
+                  "children": {"network_interfaces": ["eni-1"], "volumes": {}}}
+        network = [{"key": kind, "type": kind, "id": kind + "-1", "status": "ACTIVE",
+                    "managed_parent": "parent"} for kind in ("vpc", "subnet", "security-group")]
+        run = {"run_id": "run", "resources": network + [parent]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), \
+                patch("aws_cli.cli.create_session"), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.executor.change") as change, redirect_stdout(output):
+            self.assertEqual(main(["delete", "--run", "run", "--yes"]), 0)
+        self.assertEqual(change.call_args.args[3], network)
+        self.assertIn("Generated children", output.getvalue())
+        self.assertIn("permanently lost", output.getvalue())
+
+    def test_cancelled_instance_offers_network_as_one_cleanup_group(self):
+        parent = {"key": "parent", "type": "ec2-instance", "id": None, "status": "CANCELLED"}
+        network = [{"key": kind, "type": kind, "id": kind + "-1", "status": "ACTIVE",
+                    "managed_parent": "parent"} for kind in ("vpc", "subnet")]
+        run = {"run_id": "run", "resources": network + [parent]}
+        output = io.StringIO()
+        with patch("aws_cli.cli.manifests.inventory", return_value=[run]), \
+                patch("aws_cli.cli.create_session"), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.executor.change") as change, redirect_stdout(output):
+            self.assertEqual(main(["delete", "--run", "run", "--yes"]), 0)
+        self.assertEqual(change.call_args.args[3], network)
+        self.assertIn("<instance not launched>", output.getvalue())
+
+    def test_nat_gateway_requires_explicit_public_network(self):
+        error = io.StringIO()
+        with patch("aws_cli.cli.create_session") as session, redirect_stderr(error):
+            self.assertEqual(main(["create", "--types", "vpc,nat-gateway", "--yes"]), 1)
+            self.assertIn("requires --nat-public-network", error.getvalue())
+            session.assert_not_called()
+        output = io.StringIO()
+        with patch("builtins.input", return_value="0"), redirect_stdout(output):
+            self.assertEqual(main(["create"]), 0)
+        self.assertIn("eip: Elastic IP address; charges apply [mock-tested]", output.getvalue())
+        self.assertIn("nat-gateway: Public NAT gateway", output.getvalue())
+        self.assertIn("[mock-tested]", output.getvalue())
 
     def test_ssm_is_not_in_the_create_catalog(self):
         self.assertNotIn("ssm", dict(registry.CATALOG))

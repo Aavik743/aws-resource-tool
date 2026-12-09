@@ -16,6 +16,8 @@ _NOT_FOUND = {
     "internet-gateway": "InvalidInternetGatewayID.NotFound",
     "network-acl": "InvalidNetworkAclID.NotFound",
     "route-table": "InvalidRouteTableID.NotFound",
+    "public-internet-gateway": "InvalidInternetGatewayID.NotFound",
+    "public-route-table": "InvalidRouteTableID.NotFound",
 }
 
 

@@ -29,6 +29,14 @@ def create_parser() -> argparse.ArgumentParser:
             command.add_argument("--set", dest="tag_values", action="append", default=[])
             command.add_argument("--depends-on", action="append", default=[],
                                  help="Explicit CHILD=PARENT dependency between selected types")
+            command.add_argument("--nat-public-network", action="store_true",
+                                 help="Explicitly configure dedicated public networking for a NAT gateway")
+            command.add_argument("--confirm-nat-cost", action="store_true",
+                                 help="Explicitly approve ongoing NAT gateway charges")
+            command.add_argument("--ami-id", help="Operator-approved EBS-backed AMI ID for an instance bundle")
+            command.add_argument("--instance-type", help="EC2 instance type for the approved AMI")
+            command.add_argument("--accept-instance-risks", action="store_true",
+                                 help="Accept best-effort child ownership and cleanup risks")
         if name in ("tag", "delete", "status"):
             command.add_argument("--run", help="Tracked run ID")
         if name == "tag":
@@ -68,7 +76,7 @@ def confirm(message: str) -> bool:
 def create_menu() -> list[str]:
     available = []
     for key, description in registry.CATALOG:
-        if key in registry.HANDLERS:
+        if key in registry.HANDLERS and key not in registry.BLOCKED:
             available.append(key)
             readiness = registry.READINESS.get(key, "implemented-untested")
             print(f"{len(available)}. {key}: {description} [{readiness}]")
@@ -83,12 +91,23 @@ def create_menu() -> list[str]:
 def deletion_check_commands(manifest: dict, resource: dict) -> list[str]:
     """Provide safe, read-only AWS CLI commands for supported pending resources."""
     kind = resource["type"]
-    if kind not in ("s3", "dynamodb", "sqs", "sns", "iam-policy"):
+    if kind not in ("s3", "dynamodb", "sqs", "sns", "iam-policy", "ec2-volume"):
         return []
     region, resource_id = manifest.get("region"), resource.get("id")
     if manifest.get("account") != EXPECTED_ACCOUNT or not isinstance(region, str) or \
             not re.fullmatch(r"[a-z0-9-]+", region) or not isinstance(resource_id, str):
         return ["  Manual command unavailable: invalid account, region, or resource ID."]
+    if kind == "ec2-volume":
+        if not re.fullmatch(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})", resource_id):
+            return ["  Manual command unavailable: invalid EBS volume ID."]
+        aws = "aws.exe" if sys.platform == "win32" else "aws"
+        return [
+            "  Verify manually with the official AWS CLI (it does not read this tool's --env-file).",
+            f"  Confirm account {EXPECTED_ACCOUNT}: {aws} sts get-caller-identity --query Account --output text --region {region}",
+            f"  Check EC2: {aws} ec2 describe-volumes --volume-ids {resource_id} --region {region}",
+            f"  Check Recycle Bin: {aws} ec2 list-volumes-in-recycle-bin --volume-ids {resource_id} --region {region}",
+            "  Not-found and empty results are eventually consistent, not proof of permanent deletion.",
+        ]
     if kind == "s3":
         try:
             bucket = S3Handler.bucket_name(resource_id)
@@ -162,16 +181,32 @@ def run(args: argparse.Namespace) -> int:
                 raise ValueError("Manifest account or region does not match the caller.")
             for resource in manifest["resources"]:
                 output = f"{manifest['run_id']} {resource['type']} {resource['id']} {resource['status']}"
+                if resource.get("managed_parent"):
+                    output += f" (managed by {resource['managed_parent']})"
                 if resource["status"] == "DELETE_PENDING":
                     if resource.get("delete_acknowledged") is True:
                         output += " (AWS acknowledged delete request; completion unconfirmed)"
                     else:
                         output += " (delete outcome unknown; manual investigation required)"
-                if args.refresh and resource["id"] is not None and resource["status"] != "DELETED":
+                if resource["status"] == "DELETION_ASSUMED":
+                    output += " (best-effort only; deletion unverified, charges may continue)"
+                volume_deletion = resource["type"] == "ec2-volume" and resource["status"] in (
+                    "DELETE_PENDING", "DELETION_ASSUMED")
+                if args.refresh and volume_deletion:
+                    handler = executor.handler_for(resource["type"])
+                    _, detail = handler.deletion_observation(
+                        session, resource["id"], resource["creation_identity"])
+                    output += f" ({detail})"
+                if args.refresh and resource["id"] is not None and resource["status"] not in (
+                        "DELETED", "DELETION_ASSUMED") and not volume_deletion:
                     handler = executor.handler_for(resource["type"])
                     output += " AWS_PRESENT" if handler.exists(session, resource["id"]) else " AWS_ABSENT"
                 print(output)
-                if resource["status"] == "DELETE_PENDING":
+                if resource["type"] == "ec2-instance" and isinstance(resource.get("children"), dict):
+                    children = resource["children"]
+                    print(f"  ENIs: {children.get('network_interfaces')}")
+                    print(f"  EBS volumes: {children.get('volumes')}")
+                if resource["status"] in ("DELETE_PENDING", "DELETION_ASSUMED"):
                     for instruction in deletion_check_commands(manifest, resource):
                         print(instruction)
         if not any(run["resources"] for run in runs):
@@ -185,6 +220,8 @@ def run(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 0
         for kind in kinds:
+            if kind in registry.BLOCKED:
+                raise ValueError(f"Resource type {kind} is blocked: {registry.BLOCKED[kind]}")
             executor.handler_for(kind)
         if not args.types:
             expanded = []
@@ -203,24 +240,94 @@ def run(args: argparse.Namespace) -> int:
                     args.tag_values = [value]
         else:
             kinds = kinds * args.quantity
+        bundle = None
+        if "ec2-instance" in kinds:
+            if kinds != ["ec2-instance"] or args.depends_on or args.nat_public_network or \
+                    args.confirm_nat_cost:
+                raise ValueError("Select exactly one instance bundle without other resource types or dependencies.")
+            if not args.ami_id or not re.fullmatch(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})", args.ami_id) or \
+                    not args.instance_type or not re.fullmatch(r"[a-z0-9]+\.[a-z0-9]+", args.instance_type):
+                raise ValueError("Specify a valid approved --ami-id and --instance-type.")
+            bundle = {"image_id": args.ami_id, "instance_type": args.instance_type}
+            kinds = ["vpc", "subnet", "security-group", "ec2-instance"]
+        elif args.ami_id or args.instance_type or args.accept_instance_risks:
+            raise ValueError("Instance options require --types ec2-instance.")
+        internal_kinds = {"public-internet-gateway", "public-route-table"}
+        if internal_kinds.intersection(kinds):
+            raise ValueError("Public network operations require --nat-public-network.")
+        if args.nat_public_network:
+            required = {"vpc", "subnet", "internet-gateway", "route-table", "eip", "nat-gateway"}
+            if len(kinds) != len(required) or set(kinds) != required or args.depends_on:
+                raise ValueError("--nat-public-network requires exactly one each of vpc, subnet, "
+                                 "internet-gateway, route-table, eip and nat-gateway without --depends-on.")
+            kinds = [("public-internet-gateway" if kind == "internet-gateway" else
+                      "public-route-table" if kind == "route-table" else kind) for kind in kinds]
+            edges = [
+                "subnet=vpc", "public-internet-gateway=vpc",
+                "public-route-table=vpc", "public-route-table=subnet",
+                "public-route-table=public-internet-gateway",
+                "nat-gateway=subnet", "nat-gateway=eip",
+                "nat-gateway=public-internet-gateway", "nat-gateway=public-route-table",
+            ]
+        else:
+            if "nat-gateway" in kinds:
+                raise ValueError("A NAT gateway requires --nat-public-network and explicit networking selections.")
+            if args.confirm_nat_cost:
+                raise ValueError("--confirm-nat-cost requires --nat-public-network.")
+            edges = (["subnet=vpc", "security-group=vpc", "ec2-instance=vpc",
+                      "ec2-instance=subnet", "ec2-instance=security-group"] if bundle else args.depends_on)
         changes = tags.parse_changes(args.tag_values, []) if args.tag_values else {}
-        plan = executor.plan_for_types(kinds, args.depends_on)
+        plan = executor.plan_for_types(kinds, edges)
         print(f"Create preview: {', '.join(item.kind for item in plan)}")
-        for edge in args.depends_on:
+        if bundle:
+            print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
+                  "An instance, generated ENI, and EBS volumes incur charges.")
+            print("Child ownership and cleanup are best-effort. An unrelated concurrent attachment "
+                  "could be deleted, and unverified volumes may continue to incur charges.")
+            if not args.dry_run and not args.accept_instance_risks and \
+                    not confirm("Accept instance ownership and cleanup risks"):
+                print("Cancelled.")
+                return 0
+        if "ec2-volume" in kinds:
+            print("Each standalone volume is encrypted, 1 GiB gp3, in the first available "
+                  "standard Availability Zone; storage charges apply.")
+            print("Deletion checks are best-effort and cannot prove absence or prevent continued charges.")
+        if "eip" in kinds:
+            print("Elastic IP addresses incur charges. Release checks are not atomic; "
+                  "a concurrent association could be disconnected.")
+        for edge in edges:
             print(f"Dependency: {edge}")
+        if "nat-gateway" in kinds:
+            print("Public NAT gateway and Elastic IP charges continue until cleanup is complete.")
+            print("A concurrently attached EIP could be disconnected during NAT deletion; "
+                  "unknown outcomes require manual investigation and cleanup.")
+            if not args.dry_run and not args.confirm_nat_cost and not confirm("Approve ongoing NAT costs"):
+                print("Cancelled.")
+                return 0
         if not args.dry_run and not args.yes and not confirm("Proceed"):
             print("Cancelled.")
             return 0
         session = create_session(args.profile, args.region, args.env_file)
         with manifests.locked(root):
-            run_id = executor.create(session, root, kinds, changes, args.dry_run, plan=plan)
+            run_id = executor.create(session, root, kinds, changes, args.dry_run, plan=plan, bundle=bundle)
         print(f"Run completed: {run_id}" if run_id else "Dry run; no resources created.")
         return 0
     runs = manifests.inventory(root, args.run)
     if len(runs) != 1 and args.run:
         raise ValueError("Select exactly one run.")
-    candidates = [(run, resource) for run in runs for resource in run["resources"]
-                  if resource.get("status") == "ACTIVE"]
+    allowed_statuses = ("ACTIVE", "FAILED", "CLEANUP_READY") if args.command == "delete" else ("ACTIVE",)
+    candidates = []
+    for run in runs:
+        for resource in run["resources"]:
+            if resource.get("managed_parent"):
+                continue
+            cleanup_instance = args.command == "delete" and resource["type"] == "ec2-instance" and \
+                resource.get("status") in ("DELETION_ASSUMED", "CANCELLED") and any(
+                    item.get("managed_parent") == resource.get("key") and
+                    item.get("status") not in ("DELETED", "CANCELLED")
+                    for item in run["resources"])
+            if resource.get("status") in allowed_statuses or cleanup_instance:
+                candidates.append((run, resource))
     if getattr(args, "arn", None):
         candidates = [(run, resource) for run, resource in candidates if resource.get("id") == args.arn]
     if not candidates:
@@ -236,6 +343,13 @@ def run(args: argparse.Namespace) -> int:
         return 0
     if len({run["run_id"] for run, _ in selected}) != 1:
         raise ValueError("Select resources from one run at a time.")
+    expanded = list(selected)
+    for run, resource in selected:
+        if resource["type"] == "ec2-instance":
+            expanded.extend((run, item) for item in run["resources"]
+                            if item.get("managed_parent") == resource.get("key") and
+                            item.get("status") in allowed_statuses and (run, item) not in expanded)
+    selected = expanded
     changes = None
     if args.command == "tag":
         tag_values = args.tag_values
@@ -248,15 +362,32 @@ def run(args: argparse.Namespace) -> int:
                 return 0
             tag_values = [value]
         changes = tags.parse_changes(tag_values, args.remove)
-    print(f"{args.command.capitalize()} preview: " + ", ".join(item["id"] for _, item in selected))
+    print(f"{args.command.capitalize()} preview: " + ", ".join(
+        item["id"] or "<instance not launched>" for _, item in selected))
+    for _, item in selected:
+        if item["type"] == "ec2-instance" and isinstance(item.get("children"), dict):
+            print(f"  Generated children: {item['children']}")
+            if args.command == "delete":
+                print("Attached EBS data will be permanently lost. Child absence remains unverified.")
+    if args.command == "delete" and any(item["type"] == "ec2-volume" for _, item in selected):
+        print("Deleting an EBS volume can permanently destroy its data.")
+        print("Absence checks are best-effort; retained volumes may continue to incur charges.")
     if not args.dry_run and not args.yes and not confirm("Proceed"):
         print("Cancelled.")
         return 0
     session = create_session(args.profile, args.region, args.env_file)
     with manifests.locked(root):
-        executor.change(session, root, selected[0][0], [item for _, item in selected],
+        actionable = [item for _, item in selected if item.get("id") is not None and
+                      item.get("status") != "DELETION_ASSUMED"]
+        executor.change(session, root, selected[0][0], actionable,
                         args.command, changes, args.dry_run)
-    print("Dry run; no resources changed." if args.dry_run else "Operation complete.")
+    if args.dry_run:
+        print("Dry run; no resources changed.")
+    elif any(item["type"] == "ec2-instance" and item["status"] == "DELETION_ASSUMED"
+             for _, item in selected):
+        print("Network cleanup complete; instance child deletion remains unverified.")
+    else:
+        print("Operation complete.")
     return 0
 
 

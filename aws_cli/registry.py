@@ -3,7 +3,12 @@
 from .handlers.cloudformation import CloudFormationHandler
 from .handlers.dynamodb import DynamoDBHandler
 from .handlers.ecr import ECRHandler
+from .handlers.eip import ElasticIPHandler
+from .handlers.ec2_volume import VolumeHandler
+from .handlers.ec2_instance import InstanceHandler
 from .handlers.iam_policy import IAMPolicyHandler
+from .handlers.nat_gateway import NatGatewayHandler
+from .handlers.public_network import PublicInternetGatewayHandler, PublicRouteTableHandler
 from .handlers.s3 import S3Handler
 from .handlers.sns import SNSHandler
 from .handlers.sqs import SQSHandler
@@ -24,6 +29,12 @@ HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
                                 "iam-policy": IAMPolicyHandler(),
                                 "vpc": VPCHandler(), "security-group": SecurityGroupHandler(),
                                 "dhcp-options": DhcpOptionsHandler(),
+                                "eip": ElasticIPHandler(),
+                                "ec2-volume": VolumeHandler(),
+                                "ec2-instance": InstanceHandler(),
+                                "nat-gateway": NatGatewayHandler(),
+                                "public-internet-gateway": PublicInternetGatewayHandler(),
+                                "public-route-table": PublicRouteTableHandler(),
                                 "subnet": SubnetHandler(),
                                 "internet-gateway": InternetGatewayHandler(),
                                 "network-acl": NetworkAclHandler(),
@@ -33,7 +44,9 @@ READINESS = {"cloudformation": "mock-tested", "dynamodb": "mock-tested",
              "iam-policy": "mock-tested", "vpc": "mock-tested",
              "security-group": "mock-tested", "subnet": "mock-tested",
              "internet-gateway": "mock-tested", "network-acl": "mock-tested",
-             "route-table": "mock-tested", "dhcp-options": "mock-tested"}
+             "route-table": "mock-tested", "dhcp-options": "mock-tested",
+             "eip": "mock-tested", "nat-gateway": "mock-tested",
+             "ec2-volume": "mock-tested", "ec2-instance": "mock-tested"}
 
 BLOCKED = {
     "apigw-rest": "Identity, tagging and deletion verification are not implemented.",
@@ -60,7 +73,8 @@ CATALOG = (
     ("directconnect", "Direct Connect gateway"),
     ("dynamodb", "On-demand DynamoDB table"),
     ("asg", "Auto Scaling group; requires networking and launch template"),
-    ("ec2", "EC2 instance"),
+    ("ec2-instance", "EC2 instance; private managed bundle"),
+    ("ec2-volume", "Standalone encrypted 1 GiB gp3 EBS volume; storage charges apply"),
     ("elb", "Application Load Balancer; requires networking"),
     ("efs", "EFS file system"),
     ("beanstalk", "Elastic Beanstalk application"),
@@ -84,4 +98,6 @@ CATALOG = (
     ("internet-gateway", "Detached internet gateway; standalone only"),
     ("network-acl", "Unassociated custom network ACL; requires a dedicated VPC"),
     ("route-table", "Unassociated custom route table; requires a dedicated VPC"),
+    ("eip", "Elastic IP address; charges apply"),
+    ("nat-gateway", "Public NAT gateway; requires a public subnet and EIP; costly"),
 )
