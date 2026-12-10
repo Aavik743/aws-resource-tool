@@ -6,6 +6,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic, sleep
 
 from botocore.exceptions import ClientError
 
@@ -17,6 +18,10 @@ from .handlers.sqs import SQSHandler
 from .handlers.nat_gateway import NatGatewayHandler
 from .handlers.ec2_volume import VolumeHandler
 from .handlers.ec2_instance import InstanceHandler, InstanceReceipt
+from .handlers.asg import AutoScalingGroupHandler, LaunchTemplateHandler
+from .handlers.elb_v2 import ApplicationLoadBalancerHandler, NetworkLoadBalancerHandler
+from .handlers.elb_v2_target_group import TargetGroupHandler
+from .handlers.elb_classic import ClassicLoadBalancerHandler
 from .handlers.public_network import PublicInternetGatewayHandler, PublicRouteTableHandler
 from .handlers.vpc import DhcpOptionsHandler
 from .models import CreateSpec, CreatedResource, Dependency
@@ -41,6 +46,13 @@ def handler_for(kind: str):
     if handler is None:
         reason = registry.BLOCKED.get(kind, "Not implemented.")
         raise ValueError(f"Resource type {kind} is blocked: {reason}")
+    return handler
+
+
+def handler_for_resource(resource: dict):
+    handler = handler_for(resource["type"])
+    if resource["type"] == "elb-v2" and resource.get("bundle_config", {}).get("lb_type") == "network":
+        return handler_for("elb-v2-network-handler")
     return handler
 
 
@@ -81,6 +93,42 @@ def plan_for_types(kinds: list[str], edges: list[str]) -> list[CreateSpec]:
                          for key, kind in zip(keys, kinds)])
 
 
+def load_balancer_plan(quantity: int, lb_type: str = "application") -> list[CreateSpec]:
+    """Expand each load balancer into its dedicated managed graph."""
+    if not isinstance(quantity, int) or quantity < 1:
+        raise ValueError("Load balancer quantity must be positive.")
+    if lb_type not in ("application", "network", "classic"):
+        raise ValueError("Load balancer type must be application, network or classic.")
+    plan = []
+    for _ in range(quantity):
+        vpc = CreateSpec(str(uuid.uuid4()), "vpc")
+        subnet_a = CreateSpec(str(uuid.uuid4()), "subnet", (vpc.key,))
+        subnet_b = CreateSpec(str(uuid.uuid4()), "subnet", (vpc.key,))
+        security_group = CreateSpec(str(uuid.uuid4()), "security-group", (vpc.key,))
+        target_group = CreateSpec(str(uuid.uuid4()), "elb-v2-target-group", (vpc.key,)) \
+            if lb_type == "network" else None
+        dependencies = (vpc.key, subnet_a.key, subnet_b.key, security_group.key)
+        if target_group is not None:
+            dependencies += (target_group.key,)
+        load_balancer = CreateSpec(
+            str(uuid.uuid4()), "elb-classic" if lb_type == "classic" else "elb-v2", dependencies,
+        )
+        plan.extend((vpc, subnet_a, subnet_b, security_group))
+        if target_group is not None:
+            plan.append(target_group)
+        plan.append(load_balancer)
+    return ordered_plan(plan)
+
+
+def asg_plan() -> list[CreateSpec]:
+    vpc = CreateSpec(str(uuid.uuid4()), "vpc")
+    subnet = CreateSpec(str(uuid.uuid4()), "subnet", (vpc.key,))
+    group = CreateSpec(str(uuid.uuid4()), "security-group", (vpc.key,))
+    template = CreateSpec(str(uuid.uuid4()), "asg-launch-template", (vpc.key, subnet.key, group.key))
+    parent = CreateSpec(str(uuid.uuid4()), "asg", (vpc.key, subnet.key, group.key, template.key))
+    return ordered_plan([vpc, subnet, group, template, parent])
+
+
 def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
            dry_run: bool = False, *, plan: list[CreateSpec] | None = None,
            bundle: dict[str, str] | None = None) -> str | None:
@@ -92,7 +140,36 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     if Counter(item.kind for item in ordered) != Counter(kinds):
         raise ValueError("Creation plan must match the selected resources.")
     instances = [item for item in ordered if item.kind == "ec2-instance"]
-    if instances:
+    asgs = [item for item in ordered if item.kind == "asg"]
+    load_balancers = [item for item in ordered if item.kind in ("elb-v2", "elb-classic")]
+    if "elb-v2-network-handler" in kinds or \
+            ("elb-v2-target-group" in kinds and not load_balancers) or \
+            ("asg-launch-template" in kinds and not asgs):
+        raise ValueError("Internal load balancer resources cannot be selected directly.")
+    if asgs:
+        if len(asgs) != 1 or Counter(kinds) != Counter(
+                ["vpc", "subnet", "security-group", "asg-launch-template", "asg"]) or \
+                not isinstance(bundle, dict) or set(bundle) != {
+                    "image_id", "instance_type", "service_linked_role_arn", "accept_best_effort",
+                    "accept_best_effort_cleanup"} or \
+                bundle["accept_best_effort"] is not True or bundle["accept_best_effort_cleanup"] is not True or any(
+                    not isinstance(bundle[key], str) or not bundle[key]
+                    for key in ("image_id", "instance_type", "service_linked_role_arn")):
+            raise ValueError("One ASG bundle requires an approved AMI, instance type, and identity risk acceptance.")
+        instance_spec = asgs[0]
+        if set(instance_spec.dependencies) != {item.key for item in ordered if item is not instance_spec}:
+            raise ValueError("ASG bundle dependencies are incomplete.")
+        plan_by_kind = {item.kind: item for item in ordered}
+        vpc_key = plan_by_kind["vpc"].key
+        subnet_key = plan_by_kind["subnet"].key
+        group_key = plan_by_kind["security-group"].key
+        if plan_by_kind["vpc"].dependencies or \
+                plan_by_kind["subnet"].dependencies != (vpc_key,) or \
+                plan_by_kind["security-group"].dependencies != (vpc_key,) or \
+                plan_by_kind["asg-launch-template"].dependencies != (vpc_key, subnet_key, group_key):
+            raise ValueError("ASG child dependency graph is invalid.")
+        AutoScalingGroupHandler.role_name(bundle["service_linked_role_arn"])
+    elif instances:
         if len(instances) != 1 or Counter(kinds) != Counter(
                 ["vpc", "subnet", "security-group", "ec2-instance"]) or \
                 not isinstance(bundle, dict) or set(bundle) != {"image_id", "instance_type"} or \
@@ -101,6 +178,40 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         instance_spec = instances[0]
         if set(instance_spec.dependencies) != {item.key for item in ordered if item is not instance_spec}:
             raise ValueError("Instance bundle dependencies are incomplete.")
+    elif load_balancers:
+        lb_type = bundle.get("lb_type") if isinstance(bundle, dict) else None
+        parent_kind = "elb-classic" if lb_type == "classic" else "elb-v2"
+        expected = {"vpc": len(load_balancers), "subnet": 2 * len(load_balancers),
+                    "security-group": len(load_balancers), parent_kind: len(load_balancers)}
+        if lb_type == "network":
+            expected["elb-v2-target-group"] = len(load_balancers)
+        if Counter(kinds) != Counter({
+                **expected,
+        }) or not isinstance(bundle, dict) or set(bundle) != {
+                "listener_port", "lb_type", "accept_best_effort"} or \
+                lb_type not in ("application", "network", "classic") or \
+                bundle["accept_best_effort"] is not True or \
+                type(bundle["listener_port"]) is not int or not 1 <= bundle["listener_port"] <= 65535:
+            raise ValueError("Each load balancer requires dedicated networking and an explicit listener port.")
+        plan_by_key = {item.key: item for item in ordered}
+        assigned_children = set()
+        for parent in load_balancers:
+            children = [plan_by_key[key] for key in parent.dependencies]
+            expected_children = ["vpc", "subnet", "subnet", "security-group"]
+            if lb_type == "network":
+                expected_children.append("elb-v2-target-group")
+            if Counter(item.kind for item in children) != Counter(expected_children):
+                raise ValueError("Each Application Load Balancer requires one VPC, two subnets, and one security group.")
+            if assigned_children.intersection(parent.dependencies):
+                raise ValueError("Application Load Balancer bundles cannot share dependencies.")
+            assigned_children.update(parent.dependencies)
+            vpc = next(item for item in children if item.kind == "vpc")
+            if any(item.dependencies != (vpc.key,) for item in children if item.kind != "vpc"):
+                raise ValueError("Load balancer subnets and security group must use their dedicated VPC.")
+        if assigned_children != {
+                item.key for item in ordered if item.kind in (
+                    "vpc", "subnet", "security-group", "elb-v2-target-group")}:
+            raise ValueError("Every load balancer networking resource must belong to one parent bundle.")
     elif bundle is not None:
         raise ValueError("AMI settings are only valid for an instance bundle.")
     plan_by_key = {item.key: item for item in ordered}
@@ -109,23 +220,39 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             raise ValueError(f"Resource type {kind} is blocked: {registry.BLOCKED[kind]}")
         handler_for(kind)
     for item in ordered:
-        validate = getattr(handler_for(item.kind), "validate_plan_dependencies", None)
+        planned_handler = handler_for("elb-v2-network-handler") \
+            if item.kind == "elb-v2" and load_balancers and lb_type == "network" else handler_for(item.kind)
+        validate = getattr(planned_handler, "validate_plan_dependencies", None)
         if validate is not None:
             validate([plan_by_key[key].kind for key in item.dependencies])
     identity = guard(session)
     print(f"Account: {identity['Account']}\nARN: {identity['Arn']}\nRegion: {session.region_name}")
     if dry_run:
         return None
-    image = handler_for("ec2-instance").image(session, bundle["image_id"]) if instances else None
-    zone = handler_for("ec2-instance").availability_zone(session, bundle["instance_type"]) if instances else None
+    if asgs:
+        handler_for("asg").verify_role(session, bundle["service_linked_role_arn"])
+    image = handler_for("ec2-instance").image(session, bundle["image_id"]) if instances or asgs else None
+    zone = handler_for("ec2-instance").availability_zone(session, bundle["instance_type"]) if instances or asgs else None
+    load_balancer_zones = ApplicationLoadBalancerHandler.availability_zones(session) \
+        if load_balancers else None
     if zone:
         print(f"Instance Availability Zone: {zone}")
+    if load_balancer_zones:
+        print(f"Load Balancer Availability Zones: {', '.join(load_balancer_zones)}")
     run_id = str(uuid.uuid4())
     owner = {"team": "omnitrix", "managed-by": "aws-resource-tool",
              "created-by": getpass.getuser(), "run-id": run_id}
     manifest = {"run_id": run_id, "account": identity["Account"],
                 "region": session.region_name, "caller_arn": identity["Arn"],
                 "created_at": now(), "resources": []}
+    load_balancer_children = {}
+    subnet_ordinals = {}
+    for parent in load_balancers:
+        for key in parent.dependencies:
+            load_balancer_children[key] = parent.key
+        subnets = [key for key in parent.dependencies if plan_by_key[key].kind == "subnet"]
+        for ordinal, key in enumerate(subnets):
+            subnet_ordinals[key] = ordinal
     for item in ordered:
         record = {
             "key": item.key, "id": None, "name": f"aws-resource-{uuid.uuid4()}",
@@ -133,15 +260,27 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             "dependencies": list(item.dependencies), "ownership_tags": owner.copy(),
             "created_at": now(),
         }
-        if instances:
+        if item.kind == "elb-classic":
+            record["name"] = f"cl{uuid.uuid4().hex[:30]}"
+        if instances or asgs:
             if item is instance_spec:
                 record["bundle_config"] = bundle.copy()
-                record["best_effort_child_ownership"] = True
-                record["best_effort_child_cleanup"] = True
+                if instances:
+                    record["best_effort_child_ownership"] = True
+                    record["best_effort_child_cleanup"] = True
             else:
                 record["managed_parent"] = instance_spec.key
                 if item.kind == "subnet":
                     record["availability_zone"] = zone
+        elif load_balancers:
+            if item in load_balancers:
+                record["bundle_config"] = bundle.copy()
+            elif item.key in load_balancer_children:
+                record["managed_parent"] = load_balancer_children[item.key]
+                if item.kind == "subnet":
+                    ordinal = subnet_ordinals[item.key]
+                    record["availability_zone"] = load_balancer_zones[ordinal]
+                    record["cidr_block"] = f"10.0.{ordinal + 1}.0/24"
         manifest["resources"].append(record)
     manifests.save(root, manifest)
     print(f"Run ID: {run_id}")
@@ -156,7 +295,7 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         guard(session)
         record["status"] = "CREATING"
         manifests.save(root, manifest)
-        handler = handler_for(record["type"])
+        handler = handler_for_resource(record)
         if isinstance(handler, InstanceHandler):
             try:
                 receipt = handler.launch(session, record["name"], {**user_tags, **owner}, dependencies,
@@ -171,9 +310,32 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                     record["launch_rejection"] = {"code": "Unsupported", "request_id": metadata["RequestId"]}
                     manifests.save(root, manifest)
                 raise
-        elif instances and record["type"] == "subnet":
-            receipt = handler.create_in_zone(session, record["name"], {**user_tags, **owner},
-                                             dependencies, zone)
+        elif isinstance(handler, LaunchTemplateHandler):
+            receipt = handler.create_for_bundle(
+                session, record["name"], {**user_tags, **owner}, dependencies,
+                image, bundle["instance_type"])
+        elif isinstance(handler, AutoScalingGroupHandler):
+            receipt = handler.create_for_bundle(
+                session, record["name"], {**user_tags, **owner}, dependencies,
+                bundle["service_linked_role_arn"])
+        elif isinstance(handler, ClassicLoadBalancerHandler):
+            receipt = handler.create_with_port(
+                session, record["name"], {**user_tags, **owner}, dependencies,
+                record["bundle_config"]["listener_port"],
+            )
+        elif isinstance(handler, TargetGroupHandler):
+            receipt = handler.create_for_listener(
+                session, record["name"], {**user_tags, **owner}, dependencies,
+                by_key[record["managed_parent"]]["bundle_config"]["listener_port"],
+            )
+        elif (instances or asgs or load_balancers) and record["type"] == "subnet" and \
+                "availability_zone" in record:
+            arguments = (session, record["name"], {**user_tags, **owner}, dependencies,
+                         record["availability_zone"])
+            if load_balancers:
+                receipt = handler.create_in_zone(*arguments, record["cidr_block"])
+            else:
+                receipt = handler.create_in_zone(*arguments)
         else:
             receipt = handler.create(session, record["name"], {**user_tags, **owner}, dependencies)
         if not isinstance(receipt, (CreatedResource, InstanceReceipt)) or \
@@ -194,8 +356,55 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         manifests.save(root, manifest)
         if not valid_identity:
             raise ValueError("Create returned an ID without creation evidence; manual investigation required.")
-        if instances and record["type"] == "subnet":
+        if isinstance(handler, ClassicLoadBalancerHandler):
+            guard(session)
+            record["creation_identity"] = handler.capture_identity(
+                session, record["id"], record["creation_identity"])
+            manifests.save(root, manifest)
+        if isinstance(handler, AutoScalingGroupHandler):
+            guard(session)
+            record["creation_identity"] = handler.capture_identity(
+                session, record["id"], record["creation_identity"])
+            manifests.save(root, manifest)
+        if (instances or asgs) and record["type"] == "subnet":
             handler.verify_zone(session, record["id"], zone)
+        if isinstance(handler, ApplicationLoadBalancerHandler):
+            verify(session, manifest, record, statuses=("UNVERIFIED",), initializing=True)
+            for key in record["dependencies"]:
+                verify(session, manifest, by_key[key])
+
+            def checkpoint(listener_status: str, new_identity: str) -> None:
+                guard(session)
+                record["listener_status"] = listener_status
+                record["creation_identity"] = new_identity
+                manifests.save(root, manifest)
+
+            try:
+                arguments = (session, record["id"], record["creation_identity"],
+                             record["bundle_config"]["listener_port"], {**user_tags, **owner}, checkpoint)
+                if isinstance(handler, NetworkLoadBalancerHandler):
+                    target_group = next(item.resource_id for item in dependencies.values()
+                                        if item.kind == "elb-v2-target-group")
+                    handler.initialize_bundle(*arguments, target_group)
+                else:
+                    handler.initialize_bundle(*arguments)
+            except ClientError as exc:
+                metadata = exc.response.get("ResponseMetadata", {})
+                status_code = metadata.get("HTTPStatusCode")
+                request_id = metadata.get("RequestId")
+                if exc.operation_name == "CreateListener" and \
+                        isinstance(status_code, int) and 400 <= status_code < 500 and \
+                        isinstance(request_id, str) and request_id:
+                    record["listener_status"] = "REJECTED"
+                    record["listener_failure"] = {
+                        "code": exc.response.get("Error", {}).get("Code", "unknown"),
+                        "request_id": request_id,
+                    }
+                    record["status"] = "FAILED"
+                    manifests.save(root, manifest)
+                raise
+            record["listener_status"] = "VERIFIED"
+            manifests.save(root, manifest)
         if isinstance(handler, InstanceHandler):
             discover_instance(session, root, manifest, record, handler)
         if isinstance(handler, (PublicInternetGatewayHandler, PublicRouteTableHandler)):
@@ -260,6 +469,10 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 raise ValueError("NAT gateway provisioning failed; delete the tracked run.")
             if state != "available":
                 raise ValueError("NAT gateway provisioning is pending; use status --recover.")
+        if isinstance(handler, ApplicationLoadBalancerHandler):
+            state = handler.state(session, record["id"])
+            if state != "active":
+                raise ValueError(f"Application Load Balancer provisioning is {state}; use status --recover.")
         record["status"] = "ACTIVE"
         manifests.save(root, manifest)
     return run_id
@@ -290,6 +503,14 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
         raise ValueError("Manifest region does not match the selected region.")
     if resource.get("created") is not True or resource.get("status") not in statuses:
         raise ValueError("Resource is not verified active and tool-created.")
+    if resource["type"] in ("elb-v2", "elb-classic") and (
+            not isinstance(resource.get("bundle_config"), dict) or
+            resource["bundle_config"].get("accept_best_effort") is not True):
+        raise ValueError("Load balancer best-effort ownership risk acceptance is missing.")
+    if resource["type"] == "asg" and (
+            not isinstance(resource.get("bundle_config"), dict) or
+            resource["bundle_config"].get("accept_best_effort") is not True):
+        raise ValueError("ASG identity risk acceptance is missing.")
     if not resource.get("id") or not resource.get("creation_identity"):
         raise ValueError("Creation evidence is missing.")
     owner = resource.get("ownership_tags")
@@ -298,7 +519,7 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
             not owner.get("created-by") or resource.get("base") is not None or \
             any(key in owner for key in ("aws-resource-base",)):
         raise ValueError("Resource ownership evidence is missing.")
-    handler = handler_for(resource["type"])
+    handler = handler_for_resource(resource)
     if not handler.exists(session, resource["id"]):
         raise ValueError("Tracked resource was not found; ownership could not be verified.")
     if resource["status"] == "CLEANUP_READY" or (
@@ -312,10 +533,18 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
             )
         else:
             matcher = handler.matches_cleanup_identity
+    elif resource["status"] == "DELETE_PENDING" and resource.get("delete_acknowledged") is True and \
+            callable(getattr(handler, "matches_deletion_identity", None)):
+        matcher = handler.matches_deletion_identity
     else:
         matcher = handler.matches_creation_identity if initializing else handler.matches_identity
     if not matcher(session, resource["id"], resource["creation_identity"]):
         raise ValueError("Tracked resource identity has changed.")
+    if isinstance(handler, TargetGroupHandler):
+        parents = [item for item in manifest["resources"] if item.get("key") == resource.get("managed_parent")]
+        if len(parents) != 1 or parents[0]["type"] != "elb-v2" or \
+                not handler.unshared(session, resource["id"], parents[0].get("id")):
+            raise ValueError("Target group associations could not be verified.")
     if resource["type"] == "subnet" and "availability_zone" in resource:
         handler.verify_zone(session, resource["id"], resource["availability_zone"])
     actual = handler.read_tags(session, resource["id"])
@@ -605,6 +834,204 @@ def instance_cleanup_ready(resource: dict) -> bool:
         (last - first).total_seconds() >= 120
 
 
+def load_balancer_cleanup_children(session, manifest: dict, parent: dict) -> list[dict]:
+    if manifest.get("account") != guard(session).get("Account") or \
+            manifest.get("region") != session.region_name:
+        raise ValueError("Manifest account or region does not match the caller.")
+    owner = parent.get("ownership_tags")
+    if parent.get("type") not in ("elb-v2", "elb-classic") or parent.get("status") != "BUNDLE_CLEANUP_PENDING" or \
+            not isinstance(parent.get("bundle_config"), dict) or \
+            parent["bundle_config"].get("accept_best_effort") is not True or \
+            parent.get("created") is not True or not parent.get("id") or \
+            not parent.get("creation_identity") or parent.get("delete_verified") is not True or \
+            parent.get("delete_acknowledged") is not True or not isinstance(owner, dict) or \
+            owner.get("run-id") != manifest["run_id"] or owner.get("team") != "omnitrix" or \
+            owner.get("managed-by") != "aws-resource-tool" or not owner.get("created-by") or \
+            parent.get("base") is not None or "aws-resource-base" in owner:
+        raise ValueError("Load balancer cleanup evidence is incomplete.")
+    children = [item for item in manifest["resources"] if item.get("managed_parent") == parent["key"]]
+    expected_children = ["vpc", "subnet", "subnet", "security-group"]
+    if parent.get("bundle_config", {}).get("lb_type") == "network":
+        expected_children.append("elb-v2-target-group")
+    if Counter(item["type"] for item in children) != Counter(expected_children) or \
+            len(parent["dependencies"]) != len(children) or \
+            set(parent["dependencies"]) != {item["key"] for item in children}:
+        raise ValueError("Load balancer cleanup graph is incomplete.")
+    vpc = next(item for item in children if item["type"] == "vpc")
+    if vpc["dependencies"] or any(item["dependencies"] != [vpc["key"]]
+                                  for item in children if item is not vpc):
+        raise ValueError("Load balancer network dependencies are invalid.")
+    if any(item["status"] == "CANCELLED" and (item.get("id") is not None or item.get("created") is not False)
+           for item in children):
+        raise ValueError("Cancelled load balancer child has uncertain creation evidence.")
+    if handler_for_resource(parent).exists(session, parent["id"]):
+        raise ValueError("Load balancer absence is unverified; network cleanup is blocked.")
+    return children
+
+
+def finish_load_balancer_cleanup(session, root: Path, manifest: dict, parent: dict) -> bool:
+    children = load_balancer_cleanup_children(session, manifest, parent)
+    if any(item["status"] not in ("DELETED", "CANCELLED") for item in children):
+        return False
+    parent["status"] = "DELETION_ASSUMED"
+    parent["deletion_observed_at"] = now()
+    manifests.save(root, manifest)
+    return True
+
+
+def asg_absence_observed(resource: dict) -> bool:
+    count = resource.get("absence_observations")
+    first = resource.get("absence_first_at")
+    last = resource.get("absence_last_at")
+    if type(count) is not int or count < 3 or not isinstance(first, str) or not isinstance(last, str):
+        return False
+    try:
+        start = datetime.fromisoformat(first)
+        end = datetime.fromisoformat(last)
+    except ValueError:
+        return False
+    return start.utcoffset() is not None and end.utcoffset() is not None and \
+        (end - start).total_seconds() >= 120
+
+
+def asg_cleanup_children(session, manifest: dict, parent: dict) -> list[dict]:
+    if manifest.get("account") != guard(session).get("Account") or \
+            manifest.get("region") != session.region_name:
+        raise ValueError("Manifest account or region does not match the caller.")
+    owner = parent.get("ownership_tags")
+    cancelled = parent.get("status") == "CANCELLED" and parent.get("id") is None and \
+        parent.get("created") is False
+    observed = parent.get("status") == "BUNDLE_CLEANUP_PENDING" and \
+        parent.get("created") is True and bool(parent.get("id")) and bool(parent.get("creation_identity")) and \
+        parent.get("delete_verified") is True and parent.get("delete_acknowledged") is True and \
+        asg_absence_observed(parent)
+    if parent.get("type") != "asg" or not (cancelled or observed) or \
+            not isinstance(parent.get("bundle_config"), dict) or \
+            parent["bundle_config"].get("accept_best_effort") is not True or \
+            parent["bundle_config"].get("accept_best_effort_cleanup") is not True or \
+            not isinstance(owner, dict) or owner.get("run-id") != manifest["run_id"] or \
+            owner.get("team") != "omnitrix" or owner.get("managed-by") != "aws-resource-tool" or \
+            not owner.get("created-by") or parent.get("base") is not None or "aws-resource-base" in owner:
+        raise ValueError("ASG cleanup evidence is incomplete.")
+    children = [item for item in manifest["resources"] if item.get("managed_parent") == parent["key"]]
+    if Counter(item["type"] for item in children) != Counter(
+            ["vpc", "subnet", "security-group", "asg-launch-template"]) or \
+            len(parent["dependencies"]) != len(children) or \
+            set(parent["dependencies"]) != {item["key"] for item in children}:
+        raise ValueError("ASG cleanup graph is incomplete.")
+    by_kind = {item["type"]: item for item in children}
+    vpc = by_kind["vpc"]["key"]
+    subnet = by_kind["subnet"]["key"]
+    group = by_kind["security-group"]["key"]
+    if by_kind["vpc"]["dependencies"] or by_kind["subnet"]["dependencies"] != [vpc] or \
+            by_kind["security-group"]["dependencies"] != [vpc] or \
+            by_kind["asg-launch-template"]["dependencies"] != [vpc, subnet, group]:
+        raise ValueError("ASG child dependency graph is invalid.")
+    if any(item["status"] == "CANCELLED" and (item.get("id") is not None or item.get("created") is not False)
+           for item in children):
+        raise ValueError("Cancelled ASG child has uncertain creation evidence.")
+    if not cancelled and handler_for_resource(parent).exists(session, parent["id"]):
+        raise ValueError("ASG absence is unverified; child cleanup is blocked.")
+    for child in children:
+        if asg_child_cleanup_ready(child) and handler_for_resource(child).exists(session, child["id"]):
+            raise ValueError("A previously absent ASG bundle child is present; cleanup is blocked.")
+    return children
+
+
+def asg_child_cleanup_ready(resource: dict) -> bool:
+    return resource.get("status") == "DELETION_ASSUMED" and \
+        resource.get("created") is True and resource.get("delete_verified") is True and \
+        resource.get("delete_acknowledged") is True and \
+        isinstance(resource.get("id"), str) and bool(resource["id"]) and \
+        isinstance(resource.get("creation_identity"), str) and bool(resource["creation_identity"]) and \
+        asg_absence_observed(resource)
+
+
+def observe_asg_deletion(session, root: Path, manifest: dict, resource: dict) -> str:
+    handler = handler_for_resource(resource)
+    if handler.exists(session, resource["id"]):
+        resource.pop("absence_first_at", None)
+        resource.pop("absence_last_at", None)
+        resource.pop("absence_observations", None)
+        manifests.save(root, manifest)
+        return "resource still present"
+    observed_at = datetime.fromisoformat(now())
+    first_value = resource.get("absence_first_at")
+    last_value = resource.get("absence_last_at")
+    count = resource.get("absence_observations", 0)
+    if first_value is None and last_value is None and count == 0:
+        first = observed_at
+        last = observed_at
+        count = 1
+    else:
+        if not isinstance(first_value, str) or not isinstance(last_value, str) or \
+                type(count) is not int or count < 1:
+            raise ValueError("Invalid ASG bundle absence checkpoint.")
+        first = datetime.fromisoformat(first_value)
+        last = datetime.fromisoformat(last_value)
+        if first.utcoffset() is None or last.utcoffset() is None or observed_at < last or last < first:
+            raise ValueError("Invalid ASG bundle absence timestamps.")
+        if (observed_at - last).total_seconds() >= 60:
+            last = observed_at
+            count += 1
+    resource["absence_first_at"] = first.isoformat()
+    resource["absence_last_at"] = last.isoformat()
+    resource["absence_observations"] = count
+    if count >= 3 and (last - first).total_seconds() >= 120:
+        resource["status"] = "BUNDLE_CLEANUP_PENDING" if resource["type"] == "asg" else "DELETION_ASSUMED"
+        detail = "best-effort absence observed; deletion remains unverified"
+    else:
+        detail = f"{count}/3 spaced absence observations recorded"
+    manifests.save(root, manifest)
+    return detail
+
+
+def finish_asg_cleanup(session, root: Path, manifest: dict, parent: dict) -> bool:
+    children = asg_cleanup_children(session, manifest, parent)
+    if any(not asg_child_cleanup_ready(item) and item["status"] != "CANCELLED" for item in children):
+        return False
+    parent["status"] = "DELETION_ASSUMED"
+    parent["deletion_observed_at"] = now()
+    manifests.save(root, manifest)
+    return True
+
+
+def wait_asg_deletion(session, root: Path, manifest: dict, resource: dict) -> None:
+    if resource.get("created") is not True or not resource.get("id") or \
+            not resource.get("creation_identity") or resource.get("delete_verified") is not True or \
+            resource.get("delete_acknowledged") is not True:
+        raise ValueError("ASG bundle deletion outcome is unknown; use status --recover and investigate.")
+    parent = next((item for item in manifest["resources"]
+                   if item.get("key") == resource.get("managed_parent")), None)
+    owner = resource if resource["type"] == "asg" else parent
+    if owner is None or owner.get("type") != "asg" or \
+            not isinstance(owner.get("bundle_config"), dict) or \
+            owner["bundle_config"].get("accept_best_effort_cleanup") is not True:
+        raise ValueError("Best-effort ASG cleanup approval is missing.")
+    deadline = monotonic() + 300
+    while True:
+        guard(session)
+        if parent is not None:
+            asg_cleanup_children(session, manifest, parent)
+        detail = observe_asg_deletion(session, root, manifest, resource)
+        print(f"{resource['type']} {resource['id']}: {detail}")
+        if resource["status"] in ("BUNDLE_CLEANUP_PENDING", "DELETION_ASSUMED"):
+            return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ValueError("ASG bundle deletion is pending; five-minute resource wait timed out. "
+                             "Use status --recover, then repeat delete; do not retry unknown outcomes.")
+        sleep(min(60, remaining))
+
+
+def waits_for_load_balancer_cleanup(resource: dict) -> bool:
+    config = resource.get("bundle_config")
+    return resource.get("type") == "elb-classic" or (
+        resource.get("type") == "elb-v2" and isinstance(config, dict)
+        and config.get("lb_type") == "application"
+    )
+
+
 def change(session, root: Path, manifest: dict, resources: list[dict],
            operation: str, changes: dict[str, str | None] | None = None,
            dry_run: bool = False) -> None:
@@ -617,15 +1044,21 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                       [k for k, v in changes.items() if v is None])
     guard(session)
     manifest = manifests.load(root, manifest["run_id"])
-    ids = [r["id"] for r in resources]
+    ids = [r["id"] if r["id"] is not None else r.get("key") for r in resources]
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate selected resource.")
     tracked = {r["id"]: r for r in manifest["resources"] if r["id"] is not None}
+    tracked.update({r["key"]: r for r in manifest["resources"]
+                    if r["id"] is None and r.get("key")})
     if any(item not in tracked for item in ids):
         raise ValueError("A selected resource is not uniquely tracked.")
     resources = [tracked[item] for item in ids]
     by_key = {resource.get("key", resource["id"]): resource for resource in manifest["resources"]}
     selected_keys = {resource.get("key", resource["id"]) for resource in resources}
+    def finished_asg_child(item: dict) -> bool:
+        parent = by_key.get(item.get("managed_parent"))
+        return parent is not None and parent.get("type") == "asg" and asg_child_cleanup_ready(item)
+
     for resource in resources:
         parent_key = resource.get("managed_parent")
         if parent_key:
@@ -638,19 +1071,22 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             if parent["status"] in ("CANCELLED", "DELETED"):
                 siblings = {item["key"] for item in manifest["resources"]
                             if item.get("managed_parent") == parent_key and
-                            item["status"] not in ("DELETED", "CANCELLED")}
+                            item["status"] not in ("DELETED", "CANCELLED") and not finished_asg_child(item)}
+                if parent["type"] in ("elb-v2", "elb-classic") and parent["status"] == "DELETED" and siblings:
+                    raise ValueError("Legacy load balancer cleanup state requires manual investigation.")
                 if operation != "delete" or not siblings <= selected_keys:
-                    raise ValueError("Instance network cleanup requires the whole managed group.")
+                    raise ValueError("Managed bundle cleanup requires the whole managed group.")
             if parent["status"] == "DELETION_ASSUMED":
                 siblings = {item["key"] for item in manifest["resources"]
                             if item.get("managed_parent") == parent_key and item["status"] != "DELETED"}
                 if operation != "delete" or not siblings <= selected_keys or not instance_cleanup_ready(parent):
                     raise ValueError("Instance network cleanup requires the whole managed group.")
-        elif resource["type"] == "ec2-instance":
+        else:
             siblings = {item["key"] for item in manifest["resources"]
-                        if item.get("managed_parent") == resource["key"] and item["status"] != "DELETED"}
+                        if item.get("managed_parent") == resource["key"] and
+                        item["status"] not in ("DELETED", "CANCELLED") and not finished_asg_child(item)}
             if not siblings <= selected_keys:
-                raise ValueError("Instance operations require the whole managed group.")
+                raise ValueError("Managed bundle operations require the whole managed group.")
     if operation == "delete":
         key_for = lambda resource: resource.get("key", resource["id"])
         all_keys = {key_for(resource) for resource in manifest["resources"]}
@@ -661,6 +1097,7 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
         for resource in manifest["resources"]:
             assumed_instance = instance_cleanup_ready(resource)
             if resource.get("status") not in ("DELETED", "CANCELLED") and not assumed_instance and \
+                    not finished_asg_child(resource) and \
                     key_for(resource) not in selected and \
                     selected.intersection(resource.get("dependencies", [])):
                 raise ValueError("An active dependent resource was not selected.")
@@ -678,14 +1115,52 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                 remaining.remove(resource)
         resources = ordered
     statuses = ("ACTIVE", "FAILED", "CLEANUP_READY") if operation == "delete" else ("ACTIVE",)
-    handlers = [verify(session, manifest, resource, statuses=statuses) for resource in resources]
+    for resource in resources:
+        if operation == "delete" and resource["status"] == "BUNDLE_CLEANUP_PENDING":
+            if resource["type"] == "asg":
+                asg_cleanup_children(session, manifest, resource)
+            else:
+                load_balancer_cleanup_children(session, manifest, resource)
+    handlers = []
+    for resource in resources:
+        parent = by_key.get(resource.get("managed_parent"))
+        pending_asg = operation == "delete" and resource["status"] == "DELETE_PENDING" and (
+            resource["type"] == "asg" or (parent is not None and parent["type"] == "asg"))
+        if pending_asg:
+            if resource.get("created") is not True or not resource.get("id") or \
+                    not resource.get("creation_identity") or resource.get("delete_verified") is not True or \
+                    resource.get("delete_acknowledged") is not True:
+                raise ValueError("ASG bundle deletion outcome is unknown; use status --recover and investigate.")
+            handlers.append(None)
+        elif operation == "delete" and resource["status"] in (
+                "DELETED", "CANCELLED", "BUNDLE_CLEANUP_PENDING"):
+            handlers.append(None)
+        else:
+            handlers.append(verify(session, manifest, resource, statuses=statuses))
     if dry_run:
         return
+    deadline = monotonic() + 300 if operation == "delete" and any(
+        waits_for_load_balancer_cleanup(item) for item in resources
+    ) else None
     for resource, handler in zip(resources, handlers):
+        if operation == "delete" and resource["status"] == "DELETE_PENDING":
+            wait_asg_deletion(session, root, manifest, resource)
+            continue
+        if handler is None:
+            continue
         guard(session)
         verify(session, manifest, resource, statuses=statuses)
         if operation == "delete" and resource.get("managed_parent"):
             parent = by_key[resource["managed_parent"]]
+            if waits_for_load_balancer_cleanup(parent) and deadline is not None and monotonic() >= deadline:
+                raise ValueError("Deletion is pending; the load balancer cleanup wait timed out.")
+            if parent["status"] == "BUNDLE_CLEANUP_PENDING":
+                if parent["type"] == "asg":
+                    asg_cleanup_children(session, manifest, parent)
+                else:
+                    load_balancer_cleanup_children(session, manifest, parent)
+            if parent["type"] == "asg" and parent["status"] == "CANCELLED":
+                asg_cleanup_children(session, manifest, parent)
             if parent["status"] == "DELETION_ASSUMED":
                 instance_handler = registry.HANDLERS.get("ec2-instance")
                 if not instance_cleanup_ready(parent) or not isinstance(instance_handler, InstanceHandler):
@@ -712,6 +1187,9 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             if any((key in actual if value is None else actual.get(key) != value)
                    for key, value in changes.items()):
                 raise ValueError("Tag readback did not match the requested changes.")
+            if isinstance(handler, ApplicationLoadBalancerHandler) and not handler.tag_changes_match(
+                    session, resource["id"], resource["creation_identity"], changes):
+                raise ValueError("Load balancer and listener tag readback did not match the requested changes.")
             if any(actual.get(key) != value for key, value in resource["ownership_tags"].items()):
                 raise ValueError("Ownership tag verification failed.")
             resource["status"] = "ACTIVE"
@@ -759,29 +1237,133 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             if partial_public:
                 verify(session, manifest, resource, statuses=("CLEANUP_READY",))
                 resource["public_cleanup_prepared"] = True
-            resource["status"] = "DELETE_PENDING"
-            resource["delete_verified"] = True
-            manifests.save(root, manifest)
-            if partial_public:
-                if isinstance(handler, PublicRouteTableHandler):
-                    handler.delete_partial(session, resource["id"], resource["creation_identity"],
-                                           resource.get("cleanup_route_acknowledged") is True,
-                                           resource.get("cleanup_disassociation_acknowledged") is True)
-                else:
-                    handler.delete_partial(session, resource["id"], resource["creation_identity"])
-            else:
-                handler.delete(session, resource["id"])
+            if isinstance(handler, TargetGroupHandler):
+                handler.ensure_deletable(session, resource["id"])
+            previous_status = resource["status"]
+            while True:
+                resource["status"] = "DELETE_PENDING"
+                resource["delete_verified"] = True
+                resource.pop("delete_rejection", None)
+                manifests.save(root, manifest)
+                try:
+                    if partial_public:
+                        if isinstance(handler, PublicRouteTableHandler):
+                            handler.delete_partial(session, resource["id"], resource["creation_identity"],
+                                                   resource.get("cleanup_route_acknowledged") is True,
+                                                   resource.get("cleanup_disassociation_acknowledged") is True)
+                        else:
+                            handler.delete_partial(session, resource["id"], resource["creation_identity"])
+                    else:
+                        handler.delete(session, resource["id"])
+                except ClientError as exc:
+                    metadata = exc.response.get("ResponseMetadata", {})
+                    if resource["type"] == "security-group" and \
+                            exc.operation_name == "DeleteSecurityGroup" and \
+                            exc.response.get("Error", {}).get("Code") == "DependencyViolation" and \
+                            metadata.get("HTTPStatusCode") == 400 and \
+                            isinstance(metadata.get("RequestId"), str) and metadata["RequestId"]:
+                        resource["status"] = previous_status
+                        resource["delete_rejection"] = {
+                            "code": "DependencyViolation", "request_id": metadata["RequestId"],
+                        }
+                        manifests.save(root, manifest)
+                        parent = by_key.get(resource.get("managed_parent"))
+                        if parent and waits_for_load_balancer_cleanup(parent) and \
+                                parent["status"] == "BUNDLE_CLEANUP_PENDING" and deadline is not None:
+                            remaining = deadline - monotonic()
+                            if remaining > 0:
+                                print("Security group still has a dependency; waiting to retry cleanup.")
+                                sleep(min(10, remaining))
+                                guard(session)
+                                if monotonic() < deadline:
+                                    verify(session, manifest, resource, statuses=(previous_status,))
+                                    load_balancer_cleanup_children(session, manifest, parent)
+                                    if monotonic() < deadline:
+                                        continue
+                            raise ValueError(
+                                "Deletion is pending; the load balancer cleanup wait timed out. "
+                                "Resolve the security group dependency and repeat delete."
+                            ) from exc
+                    raise
+                break
             resource["delete_acknowledged"] = True
             manifests.save(root, manifest)
+            parent = by_key.get(resource.get("managed_parent"))
+            if resource["type"] == "asg" or (parent is not None and parent.get("type") == "asg"):
+                wait_asg_deletion(session, root, manifest, resource)
+                continue
             if isinstance(handler, VolumeHandler):
                 detail, _ = observe_volume_deletion(session, root, manifest, resource, handler)
                 raise ValueError(f"Deletion is pending: {detail}")
-            if not handler.exists(session, resource["id"]):
-                resource["status"] = "DELETED"
-                resource["deleted_at"] = now()
+            exists = handler.exists(session, resource["id"])
+            parent = by_key.get(resource.get("managed_parent"))
+            waiting_bundle = waits_for_load_balancer_cleanup(resource) or (
+                parent is not None and waits_for_load_balancer_cleanup(parent))
+            if exists and waiting_bundle and deadline is not None:
+                print(f"Waiting for {resource['type']} deletion before continuing cleanup.")
+                while exists:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ValueError("Deletion is pending; the load balancer cleanup wait timed out.")
+                    sleep(min(10, remaining))
+                    guard(session)
+                    exists = handler.exists(session, resource["id"])
+            if not exists:
+                if resource["type"] in ("elb-v2", "elb-classic", "asg"):
+                    resource["status"] = "BUNDLE_CLEANUP_PENDING"
+                else:
+                    resource["status"] = "DELETED"
+                    resource["deleted_at"] = now()
                 manifests.save(root, manifest)
             else:
                 raise ValueError("Deletion is pending; dependent resources were not deleted.")
+    if operation == "delete":
+        for resource in resources:
+            if resource["status"] == "BUNDLE_CLEANUP_PENDING":
+                if resource["type"] == "asg":
+                    finish_asg_cleanup(session, root, manifest, resource)
+                else:
+                    finish_load_balancer_cleanup(session, root, manifest, resource)
+
+
+def retry_elbv2_tags(session, root: Path, run_id: str, resource_id: str,
+                     expected_changes: dict) -> None:
+    """Explicitly reapply a checkpointed ELBv2 tag operation."""
+    manifest = manifests.load(root, run_id)
+    if manifest.get("account") != guard(session).get("Account") or manifest.get("region") != session.region_name:
+        raise ValueError("Manifest account or region does not match the caller.")
+    pending = [item for item in manifest["resources"]
+               if item["type"] == "elb-v2" and item["status"] == "TAG_PENDING"]
+    if len(pending) != 1 or pending[0].get("id") != resource_id or \
+            pending[0].get("pending_tags") != expected_changes:
+        raise ValueError("The pending ELBv2 tag operation changed; review it again.")
+    resource = pending[0]
+    changes = resource["pending_tags"]
+    if not isinstance(changes, dict) or not changes or any(
+            not isinstance(key, str) or not key or
+            (value is not None and (not isinstance(value, str) or not value))
+            for key, value in changes.items()):
+        raise ValueError("Pending tag changes are invalid.")
+    checked = parse_changes([f"{key}={value}" for key, value in changes.items() if value is not None],
+                            [key for key, value in changes.items() if value is None])
+    if checked != changes:
+        raise ValueError("Pending tag changes are invalid.")
+    by_key = {item.get("key", item["id"]): item for item in manifest["resources"]}
+    for key in resource["dependencies"]:
+        if key not in by_key:
+            raise ValueError("Pending tag operation has a missing dependency.")
+        verify(session, manifest, by_key[key])
+    handler = verify(session, manifest, resource, statuses=("TAG_PENDING",))
+    if not isinstance(handler, ApplicationLoadBalancerHandler):
+        raise ValueError("Pending ELBv2 handler is invalid.")
+    if not handler.tag_changes_match(session, resource_id, resource["creation_identity"], changes):
+        handler.update_tags(session, resource_id, changes)
+    verify(session, manifest, resource, statuses=("TAG_PENDING",))
+    if not handler.tag_changes_match(session, resource_id, resource["creation_identity"], changes):
+        raise ValueError("Load balancer and listener tag changes remain unverified.")
+    resource["status"] = "ACTIVE"
+    del resource["pending_tags"]
+    manifests.save(root, manifest)
 
 
 def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
@@ -867,7 +1449,45 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 results.append(f"{label}: prerequisite not verified")
                 unresolved = True
                 continue
-            handler = handler_for(resource["type"])
+            handler = handler_for_resource(resource)
+            if status == "UNVERIFIED" and isinstance(handler, ClassicLoadBalancerHandler):
+                try:
+                    identity = json.loads(resource["creation_identity"])
+                except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                    raise ValueError("Classic Load Balancer creation evidence is invalid.") from exc
+                if not isinstance(identity, dict):
+                    raise ValueError("Classic Load Balancer creation evidence is invalid.")
+                if "CreatedTime" not in identity:
+                    guard(session)
+                    resource["creation_identity"] = handler.capture_identity(
+                        session, resource["id"], resource["creation_identity"])
+                    manifests.save(root, manifest)
+            if status == "UNVERIFIED" and isinstance(handler, AutoScalingGroupHandler):
+                try:
+                    identity = json.loads(resource["creation_identity"])
+                except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                    raise ValueError("ASG creation evidence is invalid.") from exc
+                if not isinstance(identity, dict):
+                    raise ValueError("ASG creation evidence is invalid.")
+                if "arn" not in identity:
+                    guard(session)
+                    resource["creation_identity"] = handler.capture_identity(
+                        session, resource["id"], resource["creation_identity"])
+                    manifests.save(root, manifest)
+            if isinstance(handler, ApplicationLoadBalancerHandler):
+                if resource.get("listener_status") == "LISTENER_PENDING":
+                    results.append(f"{label}: listener creation outcome unknown; manual investigation required")
+                    unresolved = True
+                    continue
+                if status == "UNVERIFIED" and resource.get("listener_status") not in (
+                        "LISTENER_ACKNOWLEDGED", "VERIFIED"):
+                    results.append(f"{label}: listener was not verified; manual investigation required")
+                    unresolved = True
+                    continue
+                if status == "UNVERIFIED" and handler.state(session, resource["id"]) != "active":
+                    results.append(f"{label}: Application Load Balancer provisioning is still pending")
+                    unresolved = True
+                    continue
             if status == "UNVERIFIED" and isinstance(handler, InstanceHandler):
                 discover_instance(session, root, manifest, resource, handler)
             if status in ("UNVERIFIED", "PUBLIC_ROUTE_ACK") and isinstance(
@@ -951,7 +1571,14 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                     results.append(f"{label}: tag changes not verified; manual investigation required")
                     unresolved = True
                     continue
+                if isinstance(handler, ApplicationLoadBalancerHandler) and not handler.tag_changes_match(
+                        session, resource["id"], resource["creation_identity"], changes):
+                    results.append(f"{label}: tag changes not verified; manual investigation required")
+                    unresolved = True
+                    continue
                 del resource["pending_tags"]
+            if status == "UNVERIFIED" and isinstance(handler, ApplicationLoadBalancerHandler):
+                resource["listener_status"] = "VERIFIED"
             resource["status"] = "ACTIVE"
             manifests.save(root, manifest)
             results.append(f"{label}: verified active")
@@ -959,6 +1586,16 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
             if resource.get("created") is not True or not resource.get("id") or \
                     not resource.get("creation_identity") or resource.get("delete_verified") is not True:
                 results.append(f"{label}: deletion evidence missing; manual investigation required")
+                unresolved = True
+                continue
+            parent = by_key.get(resource.get("managed_parent"))
+            if resource["type"] == "asg" or (parent is not None and parent.get("type") == "asg"):
+                if resource.get("delete_acknowledged") is not True:
+                    results.append(f"{label}: deletion outcome unknown; manual investigation required")
+                else:
+                    if parent is not None:
+                        asg_cleanup_children(session, manifest, parent)
+                    results.append(f"{label}: {observe_asg_deletion(session, root, manifest, resource)}")
                 unresolved = True
                 continue
             if resource["type"] == "ec2-instance":
@@ -982,10 +1619,12 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                     results.append(f"{label}: {observation}")
                 unresolved = True
                 continue
-            handler = handler_for(resource["type"])
+            handler = handler_for_resource(resource)
             if resource["type"] in ("dynamodb", "ecr", "s3", "sqs", "sns", "iam-policy",
                                      "dhcp-options", "eip", "nat-gateway", "ec2-volume",
-                                     "public-internet-gateway", "public-route-table") and \
+                                     "public-internet-gateway", "public-route-table",
+                                     "apigw-rest", "elb-v2", "elb-classic", "elb-v2-target-group",
+                                     "asg", "asg-launch-template") and \
                     resource.get("delete_acknowledged") is not True:
                 results.append(f"{label}: deletion outcome unknown; manual investigation required")
                 unresolved = True
@@ -1001,10 +1640,39 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 results.append(f"{label}: deletion still pending")
                 unresolved = True
             else:
-                resource["status"] = "DELETED"
-                resource["deleted_at"] = now()
-                manifests.save(root, manifest)
-                results.append(f"{label}: confirmed deleted")
+                if resource["type"] == "asg":
+                    resource["status"] = "BUNDLE_CLEANUP_PENDING"
+                    manifests.save(root, manifest)
+                    results.append(f"{label}: ASG not found; managed children require cleanup")
+                    unresolved = True
+                elif resource["type"] in ("elb-v2", "elb-classic"):
+                    resource["status"] = "BUNDLE_CLEANUP_PENDING"
+                    manifests.save(root, manifest)
+                    if finish_load_balancer_cleanup(session, root, manifest, resource):
+                        results.append(f"{label}: bundle cleanup observed; deletion remains best-effort")
+                        unresolved = True
+                    else:
+                        results.append(f"{label}: load balancer not found; managed children require cleanup")
+                        unresolved = True
+                else:
+                    resource["status"] = "DELETED"
+                    resource["deleted_at"] = now()
+                    manifests.save(root, manifest)
+                    results.append(f"{label}: confirmed deleted")
+        elif status == "BUNDLE_CLEANUP_PENDING":
+            if resource["type"] == "asg":
+                if finish_asg_cleanup(session, root, manifest, resource):
+                    results.append(f"{label}: bundle cleanup observed; deletion remains unverified")
+                    unresolved = True
+                else:
+                    results.append(f"{label}: managed children require cleanup; check status before repeating delete")
+                    unresolved = True
+            elif finish_load_balancer_cleanup(session, root, manifest, resource):
+                results.append(f"{label}: bundle cleanup observed; deletion remains best-effort")
+                unresolved = True
+            else:
+                results.append(f"{label}: managed children require cleanup")
+                unresolved = True
         elif status == "DELETION_ASSUMED" and resource["type"] == "ec2-instance":
             handler = registry.HANDLERS.get("ec2-instance")
             if not isinstance(handler, InstanceHandler) or resource.get("created") is not True or \

@@ -33,10 +33,24 @@ def create_parser() -> argparse.ArgumentParser:
                                  help="Explicitly configure dedicated public networking for a NAT gateway")
             command.add_argument("--confirm-nat-cost", action="store_true",
                                  help="Explicitly approve ongoing NAT gateway charges")
-            command.add_argument("--ami-id", help="Operator-approved EBS-backed AMI ID for an instance bundle")
+            command.add_argument("--ami-id", help="Operator-approved EBS-backed AMI ID for an instance or ASG bundle")
             command.add_argument("--instance-type", help="EC2 instance type for the approved AMI")
             command.add_argument("--accept-instance-risks", action="store_true",
                                  help="Accept best-effort child ownership and cleanup risks")
+            command.add_argument("--accept-asg-risks", action="store_true",
+                                 help="Accept ASG name collision, adoption and replacement risks")
+            command.add_argument("--accept-asg-cleanup-risks", action="store_true",
+                                 help="Accept best-effort ASG bundle deletion observations")
+            command.add_argument("--service-linked-role-arn",
+                                 help="Existing Auto Scaling service-linked role ARN for an ASG")
+            command.add_argument("--listener-port", type=int,
+                                 help="Required listener port for elb-classic or elb-v2")
+            command.add_argument("--lb-type", choices=("application", "network"),
+                                 help="ELBv2 type (default: application)")
+            command.add_argument("--accept-elbv2-risks", action="store_true",
+                                 help="Accept best-effort ELBv2 ownership and deletion risks")
+            command.add_argument("--accept-classic-elb-risks", action="store_true",
+                                 help="Accept Classic ELB name-replacement and deletion risks")
         if name in ("tag", "delete", "status"):
             command.add_argument("--run", help="Tracked run ID")
         if name == "tag":
@@ -50,6 +64,8 @@ def create_parser() -> argparse.ArgumentParser:
             status_action = command.add_mutually_exclusive_group()
             status_action.add_argument("--refresh", action="store_true")
             status_action.add_argument("--recover", action="store_true")
+            status_action.add_argument("--retry-elbv2-tags", action="store_true",
+                                       help="Reapply one pending ELBv2 tag operation after confirmation")
             command.add_argument("--rejected-launch-event",
                                  help="CloudTrail event ID for explicit rejected-instance recovery")
     return parser
@@ -163,6 +179,27 @@ def run(args: argparse.Namespace) -> int:
     if args.command == "status":
         if args.rejected_launch_event and (not args.recover or not args.run):
             raise ValueError("Rejected launch reconciliation requires --run and --recover.")
+        if args.retry_elbv2_tags:
+            if not args.run:
+                raise ValueError("ELBv2 tag retry requires --run.")
+            manifest = manifests.load(root, args.run)
+            pending = [item for item in manifest["resources"]
+                       if item["type"] == "elb-v2" and item["status"] == "TAG_PENDING"]
+            if len(pending) != 1 or not pending[0].get("id") or \
+                    not isinstance(pending[0].get("pending_tags"), dict) or not pending[0]["pending_tags"]:
+                raise ValueError("Exactly one tracked ELBv2 tag operation must be pending.")
+            resource = pending[0]
+            changes = resource["pending_tags"]
+            print(f"Retry pending tags on {resource['id']} and its recorded listener: {', '.join(changes)}")
+            print("This may overwrite concurrent tag changes; the two updates are not atomic.")
+            if not confirm("Proceed"):
+                print("Cancelled.")
+                return 0
+            session = create_session(args.profile, args.region, args.env_file)
+            with manifests.locked(root):
+                executor.retry_elbv2_tags(session, root, args.run, resource["id"], changes)
+            print("Pending load balancer and listener tags verified.")
+            return 0
         if args.recover:
             if not args.run:
                 raise ValueError("Recovery requires --run.")
@@ -195,6 +232,8 @@ def run(args: argparse.Namespace) -> int:
                 raise ValueError("Manifest account or region does not match the caller.")
             for resource in manifest["resources"]:
                 output = f"{manifest['run_id']} {resource['type']} {resource['id']} {resource['status']}"
+                if resource["type"] == "elb-classic" and resource["status"] == "CREATING":
+                    output += f" (planned name: {resource['name']}; outcome unknown)"
                 if resource.get("managed_parent"):
                     output += f" (managed by {resource['managed_parent']})"
                 if resource["status"] == "DELETE_PENDING":
@@ -202,6 +241,12 @@ def run(args: argparse.Namespace) -> int:
                         output += " (AWS acknowledged delete request; completion unconfirmed)"
                     else:
                         output += " (delete outcome unknown; manual investigation required)"
+                if resource["status"] in ("ACTIVE", "FAILED") and \
+                        isinstance(resource.get("delete_rejection"), dict) and \
+                        resource["delete_rejection"].get("code") == "DependencyViolation":
+                    output += " (delete rejected: resolve dependencies, then retry)"
+                if resource["status"] == "BUNDLE_CLEANUP_PENDING":
+                    output += " (parent not found; managed children require cleanup)"
                 if resource["status"] == "DELETION_ASSUMED":
                     output += " (best-effort only; deletion unverified, charges may continue)"
                 if resource["status"] == "CANCELLED" and \
@@ -259,7 +304,21 @@ def run(args: argparse.Namespace) -> int:
         else:
             kinds = kinds * args.quantity
         bundle = None
-        if "ec2-instance" in kinds:
+        load_balancer_bundle = False
+        asg_bundle = False
+        if "asg" in kinds:
+            if kinds != ["asg"] or args.depends_on or args.nat_public_network or args.confirm_nat_cost or \
+                    args.accept_instance_risks:
+                raise ValueError("Select exactly one ASG bundle without other types or dependencies.")
+            if not args.ami_id or not re.fullmatch(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})", args.ami_id) or \
+                    not args.instance_type or not re.fullmatch(r"[a-z0-9]+\.[a-z0-9]+", args.instance_type) or \
+                    not args.service_linked_role_arn:
+                raise ValueError("Specify an approved --ami-id, --instance-type, and existing --service-linked-role-arn.")
+            bundle = {"image_id": args.ami_id, "instance_type": args.instance_type,
+                      "service_linked_role_arn": args.service_linked_role_arn, "accept_best_effort": True,
+                      "accept_best_effort_cleanup": True}
+            asg_bundle = True
+        elif "ec2-instance" in kinds:
             if kinds != ["ec2-instance"] or args.depends_on or args.nat_public_network or \
                     args.confirm_nat_cost:
                 raise ValueError("Select exactly one instance bundle without other resource types or dependencies.")
@@ -270,9 +329,40 @@ def run(args: argparse.Namespace) -> int:
             kinds = ["vpc", "subnet", "security-group", "ec2-instance"]
         elif args.ami_id or args.instance_type or args.accept_instance_risks:
             raise ValueError("Instance options require --types ec2-instance.")
-        internal_kinds = {"public-internet-gateway", "public-route-table"}
+        if (args.accept_asg_risks or args.accept_asg_cleanup_risks) and not asg_bundle:
+            raise ValueError("ASG risk options require --types asg.")
+        if args.service_linked_role_arn and not asg_bundle:
+            raise ValueError("--service-linked-role-arn requires --types asg.")
+        if "elb-v2" in kinds or "elb-classic" in kinds:
+            classic = "elb-classic" in kinds
+            selected_kind = "elb-classic" if classic else "elb-v2"
+            if set(kinds) != {selected_kind} or args.depends_on or args.nat_public_network or \
+                    args.confirm_nat_cost or args.ami_id or args.instance_type or args.accept_instance_risks:
+                raise ValueError("Select one load balancer type per command with independent private network bundles.")
+            if (classic and (args.lb_type or args.accept_elbv2_risks)) or \
+                    (not classic and args.accept_classic_elb_risks):
+                raise ValueError("Load balancer type and risk options must match the selected service.")
+            lb_type = "classic" if classic else (args.lb_type or "application")
+            if args.listener_port is None and not args.types:
+                raw_port = input(f"{lb_type} listener port (0 cancels): ").strip()
+                if raw_port == "0":
+                    print("Cancelled.")
+                    return 0
+                if not raw_port.isdigit():
+                    raise ValueError("Specify a valid listener port.")
+                args.listener_port = int(raw_port)
+            if args.listener_port is None or not 1 <= args.listener_port <= 65535:
+                raise ValueError("Specify an explicit listener port from 1 to 65535.")
+            bundle = {"listener_port": args.listener_port, "lb_type": lb_type,
+                      "accept_best_effort": True}
+            load_balancer_bundle = True
+        elif args.listener_port is not None or args.lb_type or args.accept_elbv2_risks or \
+                args.accept_classic_elb_risks:
+            raise ValueError("Load balancer options require --types elb-classic or elb-v2.")
+        internal_kinds = {"public-internet-gateway", "public-route-table",
+                          "elb-v2-network-handler", "elb-v2-target-group", "asg-launch-template"}
         if internal_kinds.intersection(kinds):
-            raise ValueError("Public network operations require --nat-public-network.")
+            raise ValueError("Internal resources cannot be selected directly.")
         if args.nat_public_network:
             required = {"vpc", "subnet", "internet-gateway", "route-table", "eip", "nat-gateway"}
             if len(kinds) != len(required) or set(kinds) != required or args.depends_on:
@@ -293,19 +383,59 @@ def run(args: argparse.Namespace) -> int:
             if args.confirm_nat_cost:
                 raise ValueError("--confirm-nat-cost requires --nat-public-network.")
             edges = (["subnet=vpc", "security-group=vpc", "ec2-instance=vpc",
-                      "ec2-instance=subnet", "ec2-instance=security-group"] if bundle else args.depends_on)
+                      "ec2-instance=subnet", "ec2-instance=security-group"]
+                     if bundle and not asg_bundle and not load_balancer_bundle else args.depends_on)
         changes = tags.parse_changes(args.tag_values, []) if args.tag_values else {}
-        plan = executor.plan_for_types(kinds, edges)
+        if asg_bundle:
+            plan = executor.asg_plan()
+            kinds = [item.kind for item in plan]
+        elif load_balancer_bundle:
+            edges = []
+            plan = executor.load_balancer_plan(len(kinds), bundle["lb_type"])
+            kinds = [item.kind for item in plan]
+        else:
+            plan = executor.plan_for_types(kinds, edges)
         print(f"Create preview: {', '.join(item.kind for item in plan)}")
         if bundle:
-            print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
-                  "An instance, generated ENI, and EBS volumes incur charges.")
-            print("Child ownership and cleanup are best-effort. An unrelated concurrent attachment "
-                  "could be deleted, and unverified volumes may continue to incur charges.")
-            if not args.dry_run and not args.accept_instance_risks and \
-                    not confirm("Accept instance ownership and cleanup risks"):
-                print("Cancelled.")
-                return 0
+            if asg_bundle:
+                print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
+                      "Min and desired capacity are zero; max capacity is one. No instances are launched.")
+                print("ASG creation identity and name-based tag/delete checks are best-effort. "
+                      "A concurrent replacement may cause adoption or mutation of another group.")
+                if not args.dry_run and not args.accept_asg_risks and \
+                        not confirm("Accept ASG identity and replacement risks"):
+                    print("Cancelled.")
+                    return 0
+                print("Deletion uses spaced best-effort absence observations; the bundle remains unverified.")
+                if not args.dry_run and not args.accept_asg_cleanup_risks and \
+                        not confirm("Accept best-effort ASG bundle cleanup"):
+                    print("Cancelled.")
+                    return 0
+            elif load_balancer_bundle:
+                listener = ("HTTP fixed 404 response" if bundle["lb_type"] == "application" else
+                            "TCP with no registered instances" if bundle["lb_type"] == "classic" else
+                            "TCP forwarding to a managed empty target group")
+                print(f"Internal {bundle['lb_type']} load balancer; listener port "
+                      f"{bundle['listener_port']}: {listener}. No ingress, targets, internet gateway, "
+                      "NAT gateway, or EIP is created. Load balancers incur ongoing charges.")
+                service = "Classic ELB" if bundle["lb_type"] == "classic" else "ELBv2"
+                accepted = args.accept_classic_elb_risks if bundle["lb_type"] == "classic" \
+                    else args.accept_elbv2_risks
+                print(f"{service} ownership and deletion checks are best-effort. Concurrent changes or "
+                      "name collisions may result in mutation or deletion of another resource.")
+                if not args.dry_run and not accepted and \
+                        not confirm(f"Accept {service} ownership and deletion risks"):
+                    print("Cancelled.")
+                    return 0
+            else:
+                print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
+                      "An instance, generated ENI, and EBS volumes incur charges.")
+                print("Child ownership and cleanup are best-effort. An unrelated concurrent attachment "
+                      "could be deleted, and unverified volumes may continue to incur charges.")
+                if not args.dry_run and not args.accept_instance_risks and \
+                        not confirm("Accept instance ownership and cleanup risks"):
+                    print("Cancelled.")
+                    return 0
         if "ec2-volume" in kinds:
             print("Each standalone volume is encrypted, 1 GiB gp3, in the first available "
                   "standard Availability Zone; storage charges apply.")
@@ -333,7 +463,8 @@ def run(args: argparse.Namespace) -> int:
     runs = manifests.inventory(root, args.run)
     if len(runs) != 1 and args.run:
         raise ValueError("Select exactly one run.")
-    allowed_statuses = ("ACTIVE", "FAILED", "CLEANUP_READY") if args.command == "delete" else ("ACTIVE",)
+    allowed_statuses = ("ACTIVE", "FAILED", "CLEANUP_READY", "BUNDLE_CLEANUP_PENDING") \
+        if args.command == "delete" else ("ACTIVE",)
     candidates = []
     for run in runs:
         for resource in run["resources"]:
@@ -344,7 +475,14 @@ def run(args: argparse.Namespace) -> int:
                     item.get("managed_parent") == resource.get("key") and
                     item.get("status") not in ("DELETED", "CANCELLED")
                     for item in run["resources"])
-            if resource.get("status") in allowed_statuses or cleanup_instance:
+            cleanup_bundle = args.command == "delete" and resource.get("status") in ("DELETED", "CANCELLED") and any(
+                item.get("managed_parent") == resource.get("key") and
+                item.get("status") not in ("DELETED", "CANCELLED") and not (
+                    resource["type"] == "asg" and executor.asg_child_cleanup_ready(item))
+                for item in run["resources"])
+            pending_asg = args.command == "delete" and resource["type"] == "asg" and \
+                resource.get("status") == "DELETE_PENDING"
+            if resource.get("status") in allowed_statuses or cleanup_instance or cleanup_bundle or pending_asg:
                 candidates.append((run, resource))
     if getattr(args, "arn", None):
         candidates = [(run, resource) for run, resource in candidates if resource.get("id") == args.arn]
@@ -363,10 +501,14 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("Select resources from one run at a time.")
     expanded = list(selected)
     for run, resource in selected:
-        if resource["type"] == "ec2-instance":
+        if not resource.get("managed_parent"):
             expanded.extend((run, item) for item in run["resources"]
                             if item.get("managed_parent") == resource.get("key") and
-                            item.get("status") in allowed_statuses and (run, item) not in expanded)
+                            (item.get("status") in allowed_statuses or (
+                                args.command == "delete" and (
+                                    item.get("status") == "CLEANUP_READY" or
+                                    resource["type"] == "asg" and item.get("status") == "DELETE_PENDING")
+                            )) and (run, item) not in expanded)
     selected = expanded
     changes = None
     if args.command == "tag":
@@ -381,7 +523,17 @@ def run(args: argparse.Namespace) -> int:
             tag_values = [value]
         changes = tags.parse_changes(tag_values, args.remove)
     print(f"{args.command.capitalize()} preview: " + ", ".join(
-        item["id"] or "<instance not launched>" for _, item in selected))
+        item["id"] or ("<instance not launched>" if item["type"] == "ec2-instance"
+                       else "<not created>") for _, item in selected))
+    if any(item["type"] == "elb-v2" for _, item in selected):
+        print("ELBv2 ownership and deletion checks are best-effort; concurrent changes can affect other resources.")
+    if any(item["type"] == "asg" for _, item in selected):
+        print("ASG ownership checks are best-effort; a concurrent replacement can affect another group.")
+        if args.command == "delete":
+            print("Cleanup automatically waits for spaced absence observations, up to five minutes "
+                  "per resource (normally at least ten minutes for the full bundle), and remains unverified.")
+    if args.command == "delete" and any(executor.waits_for_load_balancer_cleanup(item) for _, item in selected):
+        print("Load balancer cleanup may wait up to five minutes; deletion remains best-effort.")
     for _, item in selected:
         if args.command == "delete" and item["type"] == "ec2-instance" and \
                 isinstance(item.get("launch_rejection"), dict) and \
@@ -403,11 +555,20 @@ def run(args: argparse.Namespace) -> int:
                       item.get("status") != "DELETION_ASSUMED"]
         executor.change(session, root, selected[0][0], actionable,
                         args.command, changes, args.dry_run)
+        updated = manifests.load(root, selected[0][0]["run_id"]) if (
+            not args.dry_run and args.command == "delete" and
+            any(item["type"] in ("elb-v2", "elb-classic") for _, item in selected)) else None
     if args.dry_run:
         print("Dry run; no resources changed.")
     elif any(item["type"] == "ec2-instance" and item["status"] == "DELETION_ASSUMED"
              for _, item in selected):
         print("Network cleanup complete; instance child deletion remains unverified.")
+    elif args.command == "delete" and updated is not None and any(
+            item["type"] in ("elb-v2", "elb-classic") and item["status"] == "DELETION_ASSUMED"
+            for item in updated["resources"]):
+        print("Bundle cleanup observed; deletion remains best-effort and charges may continue.")
+    elif args.command == "delete" and any(item["type"] == "asg" for _, item in selected):
+        print("ASG cleanup remains best-effort and deletion is unverified.")
     else:
         print("Operation complete.")
     return 0

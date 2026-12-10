@@ -250,15 +250,17 @@ class SubnetHandler(EC2ResourceHandler):
         return self._create(session, name, tags, dependencies)
 
     def create_in_zone(self, session, name: str, tags: dict[str, str],
-                       dependencies: dict[str, Dependency], zone: str) -> CreatedResource:
+                       dependencies: dict[str, Dependency], zone: str,
+                       cidr_block: str = "10.0.1.0/24") -> CreatedResource:
         if not isinstance(zone, str) or not zone:
             raise ValueError("An availability zone is required for the instance subnet.")
-        return self._create(session, name, tags, dependencies, zone)
+        return self._create(session, name, tags, dependencies, zone, cidr_block)
 
     def _create(self, session, name: str, tags: dict[str, str],
-                dependencies: dict[str, Dependency], zone: str | None = None) -> CreatedResource:
+                dependencies: dict[str, Dependency], zone: str | None = None,
+                cidr_block: str = "10.0.1.0/24") -> CreatedResource:
         vpc_id = _vpc_dependency(dependencies)
-        params = {"VpcId": vpc_id, "CidrBlock": "10.0.1.0/24",
+        params = {"VpcId": vpc_id, "CidrBlock": cidr_block,
                   "TagSpecifications": _tags(tags, self.resource_type, name)}
         if zone is not None:
             params["AvailabilityZone"] = zone
@@ -266,7 +268,7 @@ class SubnetHandler(EC2ResourceHandler):
         subnet = response["Subnet"]
         resource_id = subnet["SubnetId"]
         identity = self._identity({
-            "SubnetId": resource_id, "VpcId": vpc_id, "CidrBlock": "10.0.1.0/24",
+            "SubnetId": resource_id, "VpcId": vpc_id, "CidrBlock": cidr_block,
             "MapPublicIpOnLaunch": False,
         })
         return CreatedResource(resource_id, identity)

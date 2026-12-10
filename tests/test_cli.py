@@ -14,6 +14,22 @@ from aws_cli.cli import main
 
 
 class CliTests(unittest.TestCase):
+    def test_elbv2_tag_retry_requires_confirmation_and_dispatches(self):
+        manifest = {"resources": [{"type": "elb-v2", "id": "alb-arn", "status": "TAG_PENDING",
+                                   "pending_tags": {"purpose": "validation"}}]}
+        session = Mock()
+        with patch("aws_cli.cli.manifests.load", return_value=manifest), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.create_session", return_value=session), \
+                patch("aws_cli.cli.executor.retry_elbv2_tags") as retry, \
+                patch("builtins.input", side_effect=["n", "y"]), redirect_stdout(io.StringIO()):
+            args = ["status", "--run", "run", "--retry-elbv2-tags"]
+            self.assertEqual(main(args), 0)
+            retry.assert_not_called()
+            self.assertEqual(main(args), 0)
+        retry.assert_called_once_with(session, Path("manifests"), "run", "alb-arn",
+                                      {"purpose": "validation"})
+
     def test_rejected_launch_recovery_requires_confirmation(self):
         with patch("aws_cli.cli.manifests.load"), \
                 patch("aws_cli.cli.create_session") as create, \
@@ -179,7 +195,7 @@ class CliTests(unittest.TestCase):
                 session.assert_not_called()
 
     def test_unimplemented_type_is_blocked_before_authentication(self):
-        for kind in ("ssm", "apigw-rest"):
+        for kind in ("ssm", "apigw-http"):
             error = io.StringIO()
             with self.subTest(kind=kind), patch("aws_cli.cli.create_session") as session, \
                     redirect_stderr(error):

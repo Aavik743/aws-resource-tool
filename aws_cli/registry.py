@@ -1,7 +1,12 @@
 """Resource catalog and evidence-based handler readiness."""
 
 from .handlers.cloudformation import CloudFormationHandler
+from .handlers.asg import AutoScalingGroupHandler, LaunchTemplateHandler
+from .handlers.apigw_rest import RestApiHandler
 from .handlers.dynamodb import DynamoDBHandler
+from .handlers.elb_v2 import ApplicationLoadBalancerHandler, NetworkLoadBalancerHandler
+from .handlers.elb_v2_target_group import TargetGroupHandler
+from .handlers.elb_classic import ClassicLoadBalancerHandler
 from .handlers.ecr import ECRHandler
 from .handlers.eip import ElasticIPHandler
 from .handlers.ec2_volume import VolumeHandler
@@ -24,7 +29,14 @@ from .handlers.vpc import (
 from .models import Handler
 
 HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
+                                "asg": AutoScalingGroupHandler(),
+                                "asg-launch-template": LaunchTemplateHandler(),
+                                "apigw-rest": RestApiHandler(),
                                 "dynamodb": DynamoDBHandler(), "ecr": ECRHandler(),
+                                "elb-v2": ApplicationLoadBalancerHandler(),
+                                "elb-classic": ClassicLoadBalancerHandler(),
+                                "elb-v2-network-handler": NetworkLoadBalancerHandler(),
+                                "elb-v2-target-group": TargetGroupHandler(),
                                 "s3": S3Handler(), "sqs": SQSHandler(), "sns": SNSHandler(),
                                 "iam-policy": IAMPolicyHandler(),
                                 "vpc": VPCHandler(), "security-group": SecurityGroupHandler(),
@@ -41,15 +53,16 @@ HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
                                 "route-table": RouteTableHandler()}
 READINESS = {"cloudformation": "mock-tested", "dynamodb": "mock-tested",
              "ecr": "mock-tested", "s3": "mock-tested", "sqs": "mock-tested", "sns": "mock-tested",
+             "apigw-rest": "mock-tested", "elb-v2": "mock-tested", "elb-classic": "mock-tested",
              "iam-policy": "mock-tested", "vpc": "mock-tested",
              "security-group": "mock-tested", "subnet": "mock-tested",
              "internet-gateway": "mock-tested", "network-acl": "mock-tested",
              "route-table": "mock-tested", "dhcp-options": "mock-tested",
              "eip": "mock-tested", "nat-gateway": "mock-tested",
-             "ec2-volume": "mock-tested", "ec2-instance": "mock-tested"}
+             "ec2-volume": "mock-tested", "ec2-instance": "mock-tested",
+             "asg": "mock-tested"}
 
 BLOCKED = {
-    "apigw-rest": "Identity, tagging and deletion verification are not implemented.",
     "apigw-http": "Identity, tagging and deletion verification are not implemented.",
     "ecs": "Immutable cluster identity and deletion verification are not implemented.",
     "lambda": "Scoped execution role and lifecycle safeguards are not implemented.",
@@ -75,7 +88,8 @@ CATALOG = (
     ("asg", "Auto Scaling group; requires networking and launch template"),
     ("ec2-instance", "EC2 instance; private managed bundle"),
     ("ec2-volume", "Standalone encrypted 1 GiB gp3 EBS volume; storage charges apply"),
-    ("elb", "Application Load Balancer; requires networking"),
+    ("elb-classic", "Internal Classic Load Balancer; best-effort name-based ownership and deletion"),
+    ("elb-v2", "Internal ALB or NLB; best-effort ownership and deletion"),
     ("efs", "EFS file system"),
     ("beanstalk", "Elastic Beanstalk application"),
     ("ecr", "ECR repository"),
