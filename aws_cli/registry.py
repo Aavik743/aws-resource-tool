@@ -9,6 +9,7 @@ from .handlers.elb_v2_target_group import TargetGroupHandler
 from .handlers.elb_classic import ClassicLoadBalancerHandler
 from .handlers.ecr import ECRHandler
 from .handlers.ecs import ECSClusterHandler, ECSTaskDefinitionHandler, ECSServiceHandler
+from .handlers.eks import EKSClusterHandler
 from .handlers.eip import ElasticIPHandler
 from .handlers.ec2_volume import VolumeHandler
 from .handlers.ec2_instance import InstanceHandler
@@ -46,6 +47,7 @@ HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
                                 "ecs-cluster": ECSClusterHandler(),
                                 "ecs-task-definition": ECSTaskDefinitionHandler(),
                                 "ecs-service": ECSServiceHandler(),
+                                "eks-cluster": EKSClusterHandler(),
                                 "asg": AutoScalingGroupHandler(),
                                 "asg-launch-template": LaunchTemplateHandler(),
                                 "apigw-rest": RestApiHandler(),
@@ -92,11 +94,12 @@ READINESS = {"cloudformation": "mock-tested", "dynamodb": "mock-tested",
              "route53-hosted-zone": "mock-tested", "route53-health-check": "mock-tested",
              "route53-resolver-endpoint": "mock-tested",
              "rds-db-instance": "mock-tested", "rds-db-snapshot": "mock-tested",
-             "lambda": "mock-tested"}
+             "lambda": "mock-tested", "eks-cluster": "mock-tested"}
 
 BLOCKED = {
     "apigw-http": "Identity, tagging and deletion verification are not implemented.",
     "ecs": "Use the exact ecs-cluster, ecs-task-definition, or ecs-service resource key.",
+    "eks": "Use the exact eks-cluster resource key.",
     "route53": "Use route53-hosted-zone, route53-health-check, or route53-resolver-endpoint.",
     "route53-resolver": "Only the inbound route53-resolver-endpoint is supported.",
     "rds": "Use the exact rds-db-instance or rds-db-snapshot resource key.",
@@ -130,7 +133,7 @@ CATALOG = (
     ("ecs-cluster", "ECS cluster only; no tasks; best-effort generation and deletion checks"),
     ("ecs-task-definition", "ECS task definition; requires approved image and scoped roles"),
     ("ecs-service", "ECS service; dedicated private networking; desired count zero"),
-    ("eks", "EKS cluster; costly, requires networking"),
+    ("eks-cluster", "EKS control plane; costly; dedicated networking and cluster role required"),
     ("lambda", "Lambda Hello World function with a dedicated IAM role"),
     ("rds-db-instance", "Private RDS DB instance and dedicated network; costly"),
     ("rds-db-snapshot", "Snapshot of a tracked DB instance; storage charges apply"),

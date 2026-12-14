@@ -288,13 +288,19 @@ class CliTests(unittest.TestCase):
                 session.assert_not_called()
 
     def test_unimplemented_type_is_blocked_before_authentication(self):
-        for kind in ("ssm", "apigw-http"):
+        for kind in ("ssm", "apigw-http", "eks"):
             error = io.StringIO()
             with self.subTest(kind=kind), patch("aws_cli.cli.create_session") as session, \
                     redirect_stderr(error):
                 self.assertEqual(main(["create", "--types", kind, "--yes"]), 1)
                 self.assertIn("blocked", error.getvalue())
                 session.assert_not_called()
+
+    def test_eks_requires_supplied_role_before_authentication(self):
+        with patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main(["create", "--types", "eks-cluster", "--yes"]), 1)
+        self.assertIn("cluster role", error.getvalue())
+        session.assert_not_called()
 
     def test_instance_bundle_preview_requires_approved_inputs_and_expands_dependencies(self):
         blocked = {key: value for key, value in registry.BLOCKED.items() if key != "ec2-instance"}

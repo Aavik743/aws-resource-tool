@@ -8,7 +8,7 @@ from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import ecs_executor, executor, lambda_executor, manifests, rds_executor, registry, route53_executor, tags
+from . import ecs_executor, eks_executor, executor, lambda_executor, manifests, rds_executor, registry, route53_executor, tags
 from .auth import AuthenticationError, caller_identity, create_session
 from .handlers.s3 import S3Handler
 from .safety import AccountError, EXPECTED_ACCOUNT
@@ -53,6 +53,11 @@ def create_parser() -> argparse.ArgumentParser:
                                  help="Accept ECS creation, adoption and generation replacement risks")
             command.add_argument("--accept-ecs-cleanup-risks", action="store_true",
                                  help="Accept repeated best-effort ECS deletion observations")
+            command.add_argument("--eks-role-arn", help="Existing EKS cluster IAM role ARN")
+            command.add_argument("--accept-eks-risks", action="store_true",
+                                 help="Accept EKS replacement and best-effort cleanup risks")
+            command.add_argument("--confirm-eks-cost", action="store_true",
+                                 help="Approve ongoing EKS control-plane charges")
             command.add_argument("--listener-port", type=int,
                                  help="Required listener port for elb-classic or elb-v2")
             command.add_argument("--lb-type", choices=("application", "network"),
@@ -101,6 +106,8 @@ def create_parser() -> argparse.ArgumentParser:
                                        help="Reapply one pending ELBv2 tag operation after confirmation")
             command.add_argument("--rejected-launch-event",
                                  help="CloudTrail event ID for explicit rejected-instance recovery")
+            command.add_argument("--eks-create-event",
+                                 help="CloudTrail event ID for explicit EKS creation recovery")
     return parser
 
 
@@ -210,6 +217,8 @@ def run(args: argparse.Namespace) -> int:
         return 0
     root = Path("manifests")
     if args.command == "status":
+        if args.eks_create_event and (not args.recover or not args.run or args.rejected_launch_event):
+            raise ValueError("EKS creation reconciliation requires --run and --recover.")
         if args.rejected_launch_event and (not args.recover or not args.run):
             raise ValueError("Rejected launch reconciliation requires --run and --recover.")
         if args.retry_elbv2_tags:
@@ -242,12 +251,21 @@ def run(args: argparse.Namespace) -> int:
                 if not confirm("Accept this risk and inspect the rejected launch"):
                     print("Cancelled.")
                     return 0
+            if args.eks_create_event:
+                print("EKS recovery uses best-effort creation evidence. "
+                      "Name replacement races remain possible.")
+                if not confirm("Accept this risk and reconcile the EKS cluster"):
+                    print("Cancelled.")
+                    return 0
             session = create_session(args.profile, args.region, args.env_file)
             with manifests.locked(root):
                 if args.rejected_launch_event:
                     detail, unresolved = executor.reconcile_rejected_launch(
                         session, root, args.run, args.rejected_launch_event)
                     results = [detail]
+                elif args.eks_create_event:
+                    eks_executor.reconcile_creation(session, root, args.run, args.eks_create_event)
+                    results, unresolved = ["EKS creation and generated network reconciled; identity is best-effort."], False
                 else:
                     results, unresolved = executor.recover(session, root, args.run)
             for result in results:
@@ -357,7 +375,15 @@ def run(args: argparse.Namespace) -> int:
         route53_bundle = False
         rds_bundle = bool(rds_kinds.intersection(kinds))
         ecs_bundle = any(kind in ecs_executor.KINDS for kind in kinds)
+        eks_bundle = eks_executor.KIND in kinds
         lambda_bundle = "lambda" in kinds
+        if eks_bundle:
+            if kinds != [eks_executor.KIND] or args.depends_on or args.nat_public_network or args.confirm_nat_cost:
+                raise ValueError("Select exactly one EKS cluster without explicit dependencies.")
+            bundle = {"role_arn": args.eks_role_arn, "accept_risks": True, "accept_cost": True}
+            eks_executor.validate_config(bundle)
+        elif args.eks_role_arn or args.accept_eks_risks or args.confirm_eks_cost:
+            raise ValueError("EKS options require --types eks-cluster.")
         lambda_options = (args.lambda_package or args.lambda_runtime or args.lambda_handler or
                           args.lambda_role_arn or args.approve_lambda_package or args.accept_lambda_risks)
         managed_lambda = False
@@ -545,10 +571,13 @@ def run(args: argparse.Namespace) -> int:
                       "ec2-instance=subnet", "ec2-instance=security-group"]
                      if bundle and not asg_bundle and not load_balancer_bundle and
                      not ecs_bundle and not route53_bundle and not rds_bundle and
-                     not lambda_bundle else args.depends_on)
+                     not lambda_bundle and not eks_bundle else args.depends_on)
         changes = tags.parse_changes(args.tag_values, []) if args.tag_values else {}
         if managed_lambda:
             plan = lambda_executor.managed_plan()
+            kinds = [item.kind for item in plan]
+        elif eks_bundle:
+            plan = eks_executor.plan_for()
             kinds = [item.kind for item in plan]
         elif ecs_bundle:
             plan = ecs_executor.plan_for(kinds[0])
@@ -571,7 +600,20 @@ def run(args: argparse.Namespace) -> int:
             plan = executor.plan_for_types(kinds, edges)
         print(f"Create preview: {', '.join(item.kind for item in plan)}")
         if bundle:
-            if lambda_bundle:
+            if eks_bundle:
+                print("EKS control planes incur ongoing charges and may take 20 minutes or longer. "
+                      "Name-based identity and cleanup checks are best-effort; replacements may be affected.")
+                print("EKS creates a security group and interfaces. Its default group initially permits "
+                      "broad egress; the tool leaves EKS-generated rules unchanged.")
+                if not args.dry_run and not args.accept_eks_risks and not confirm(
+                        "Accept EKS replacement and best-effort cleanup risks"):
+                    print("Cancelled.")
+                    return 0
+                if not args.dry_run and not args.confirm_eks_cost and not confirm("Approve ongoing EKS costs"):
+                    print("Cancelled.")
+                    return 0
+                print("The supplied cluster role and existing EKS service-linked role are never modified or deleted.")
+            elif lambda_bundle:
                 print("The tool does not invoke Lambda. Identity and deletion checks are best-effort; "
                       "replacements may be affected. A new revision may be accepted during provisioning "
                       "or after acknowledged tagging.")
@@ -710,6 +752,7 @@ def run(args: argparse.Namespace) -> int:
                 item.get("managed_parent") == resource.get("key") and
                 item.get("status") not in ("DELETED", "CANCELLED") and not (
                     resource["type"] == "lambda" and item.get("status") == "DELETION_ASSUMED") and not (
+                    resource["type"] == eks_executor.KIND and item.get("status") == "DELETION_ASSUMED") and not (
                     resource["type"] == "asg" and executor.asg_child_cleanup_ready(item))
                 for item in run["resources"])
             cleanup_lambda = args.command == "delete" and resource["type"] == "lambda" and \
@@ -727,8 +770,10 @@ def run(args: argparse.Namespace) -> int:
                 resource.get("status") == "DELETE_PENDING"
             pending_lambda = args.command == "delete" and resource["type"] == "lambda" and \
                 resource.get("status") == "DELETE_PENDING"
+            pending_eks = args.command == "delete" and resource["type"] == eks_executor.KIND and \
+                resource.get("status") == "DELETE_PENDING"
             if resource.get("status") in allowed_statuses or cleanup_instance or cleanup_bundle or cleanup_lambda or \
-                    pending_asg or pending_ecs or pending_route53 or pending_rds or pending_lambda:
+                    pending_asg or pending_ecs or pending_route53 or pending_rds or pending_lambda or pending_eks:
                 candidates.append((run, resource))
     if getattr(args, "arn", None):
         candidates = [(run, resource) for run, resource in candidates if resource.get("id") == args.arn]
@@ -751,12 +796,16 @@ def run(args: argparse.Namespace) -> int:
             expanded.extend((run, item) for item in run["resources"]
                             if item.get("managed_parent") == resource.get("key") and
                             (item.get("status") in allowed_statuses or (
+                                resource["type"] == eks_executor.KIND and args.command == "delete" and
+                                item.get("status") == "CANCELLED") or (
                                 args.command == "delete" and (
                                     item.get("status") == "CLEANUP_READY" or
-                                    resource["type"] in ("asg", "lambda", *ecs_executor.KINDS,
+                                    resource["type"] in ("asg", "lambda", eks_executor.KIND, *ecs_executor.KINDS,
                                                          *route53_executor.PARENT_KINDS,
                                                          *rds_executor.KINDS) and
-                                    item.get("status") == "DELETE_PENDING")
+                                    (item.get("status") == "DELETE_PENDING" or (
+                                        resource["type"] == eks_executor.KIND and
+                                        item.get("status") == "DELETION_ASSUMED")))
                             )) and (run, item) not in expanded)
     selected = expanded
     changes = None
@@ -771,9 +820,10 @@ def run(args: argparse.Namespace) -> int:
                 return 0
             tag_values = [value]
         changes = tags.parse_changes(tag_values, args.remove)
+    eks_tag = args.command == "tag" and any(item["type"] == eks_executor.KIND for _, item in selected)
     print(f"{args.command.capitalize()} preview: " + ", ".join(
         item["id"] or ("<instance not launched>" if item["type"] == "ec2-instance"
-                       else "<not created>") for _, item in selected))
+                       else "<not created>") for _, item in selected if not eks_tag or item["type"] == eks_executor.KIND))
     if any(item["type"] == "elb-v2" for _, item in selected):
         print("ELBv2 ownership and deletion checks are best-effort; concurrent changes can affect other resources.")
     if any(item["type"] == "asg" for _, item in selected):
@@ -784,6 +834,9 @@ def run(args: argparse.Namespace) -> int:
     if any(item["type"] in ecs_executor.KINDS for _, item in selected):
         print("ECS generation checks are best-effort. Cleanup waits up to five minutes per resource "
               "and may remain pending much longer for AWS task-definition deletion.")
+    if any(item["type"] == eks_executor.KIND for _, item in selected):
+        print("EKS name-based checks cannot prevent replacement races. Cleanup is best-effort "
+              "and control-plane charges can continue while deletion is pending.")
     if any(item["type"] == "lambda" for _, item in selected):
         print("Lambda name-based checks cannot prevent replacement races. "
               "Acknowledged tagging may checkpoint a changed revision; "
@@ -816,6 +869,7 @@ def run(args: argparse.Namespace) -> int:
     with manifests.locked(root):
         actionable = [item for _, item in selected if item.get("id") is not None and
                       item.get("status") != "DELETION_ASSUMED" or (
+                          any(resource["type"] == eks_executor.KIND for _, resource in selected) or
                           item["type"] in ("lambda", *ecs_executor.KINDS, *rds_executor.KINDS) and
                           item.get("status") in ("CANCELLED", "DELETION_ASSUMED"))]
         executor.change(session, root, selected[0][0], actionable,
@@ -838,6 +892,8 @@ def run(args: argparse.Namespace) -> int:
         print("ECS bundle cleanup observed; deletion remains best-effort and unverified.")
     elif args.command == "delete" and any(item["type"] == "lambda" for _, item in selected):
         print("Lambda and any managed-role deletion are assumed after best-effort observations, not proven.")
+    elif args.command == "delete" and any(item["type"] == eks_executor.KIND for _, item in selected):
+        print("EKS bundle deletion is assumed after best-effort observations, not proven.")
     elif args.command == "tag" and any(item["type"] == rds_executor.AUTOMATED_BACKUP for _, item in selected):
         print("Supported resource tags updated; automated-backup tag updates are unsupported.")
     else:

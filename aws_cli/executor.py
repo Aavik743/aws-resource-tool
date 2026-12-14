@@ -134,7 +134,9 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
            bundle: dict[str, str] | None = None) -> str | None:
     if not kinds:
         raise ValueError("Select at least one resource type.")
-    from . import ecs_executor, lambda_executor, rds_executor
+    from . import ecs_executor, eks_executor, lambda_executor, rds_executor
+    if eks_executor.KIND in kinds:
+        return eks_executor.create(session, root, kinds, user_tags, dry_run, plan, bundle)
     if "lambda" in kinds:
         return lambda_executor.create(session, root, kinds, user_tags, dry_run, plan, bundle)
     if lambda_executor.ROLE_KIND in kinds:
@@ -1185,7 +1187,9 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             raise ValueError("Tag changes are required.")
         parse_changes([f"{k}={v}" for k, v in changes.items() if v is not None],
                       [k for k, v in changes.items() if v is None])
-    from . import ecs_executor, lambda_executor, rds_executor
+    from . import ecs_executor, eks_executor, lambda_executor, rds_executor
+    if any(item["type"] == eks_executor.KIND for item in manifest["resources"]):
+        return eks_executor.change(session, root, manifest, resources, operation, changes, dry_run)
     if any(item["type"] in ("lambda", lambda_executor.ROLE_KIND) for item in manifest["resources"]):
         return lambda_executor.change(session, root, manifest, resources, operation, changes, dry_run)
     if any(item["type"] in rds_executor.KINDS for item in manifest["resources"]):
@@ -1538,7 +1542,9 @@ def retry_elbv2_tags(session, root: Path, run_id: str, resource_id: str,
 def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
     """Reconcile receipts and resume checkpointed initialization and cleanup."""
     manifest = manifests.load(root, run_id)
-    from . import lambda_executor, rds_executor
+    from . import eks_executor, lambda_executor, rds_executor
+    if any(item["type"] == eks_executor.KIND for item in manifest["resources"]):
+        return eks_executor.recover(session, root, manifest)
     if any(item["type"] in ("lambda", lambda_executor.ROLE_KIND) for item in manifest["resources"]):
         return lambda_executor.recover(session, root, manifest)
     if any(item["type"] in rds_executor.KINDS for item in manifest["resources"]):
