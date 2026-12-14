@@ -1,13 +1,14 @@
 """CLI for identity and the not-yet-implemented resource operations."""
 
 import argparse
+import getpass
 import re
 import sys
 from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import executor, manifests, registry, tags
+from . import ecs_executor, executor, lambda_executor, manifests, rds_executor, registry, route53_executor, tags
 from .auth import AuthenticationError, caller_identity, create_session
 from .handlers.s3 import S3Handler
 from .safety import AccountError, EXPECTED_ACCOUNT
@@ -43,6 +44,15 @@ def create_parser() -> argparse.ArgumentParser:
                                  help="Accept best-effort ASG bundle deletion observations")
             command.add_argument("--service-linked-role-arn",
                                  help="Existing Auto Scaling service-linked role ARN for an ASG")
+            command.add_argument("--image", help="Approved same-account private ECR image URI pinned by sha256 digest")
+            command.add_argument("--execution-role-arn", help="Existing narrowly scoped ECS image-pull role")
+            command.add_argument("--task-role-arn", help="Existing ECS task role with no application permissions")
+            command.add_argument("--desired-count", type=int, default=0,
+                                 help="ECS service count; this private-network batch permits only zero")
+            command.add_argument("--accept-ecs-risks", action="store_true",
+                                 help="Accept ECS creation, adoption and generation replacement risks")
+            command.add_argument("--accept-ecs-cleanup-risks", action="store_true",
+                                 help="Accept repeated best-effort ECS deletion observations")
             command.add_argument("--listener-port", type=int,
                                  help="Required listener port for elb-classic or elb-v2")
             command.add_argument("--lb-type", choices=("application", "network"),
@@ -51,6 +61,29 @@ def create_parser() -> argparse.ArgumentParser:
                                  help="Accept best-effort ELBv2 ownership and deletion risks")
             command.add_argument("--accept-classic-elb-risks", action="store_true",
                                  help="Accept Classic ELB name-replacement and deletion risks")
+            command.add_argument("--hosted-zone-name", help="Operator-supplied private hosted-zone DNS name")
+            command.add_argument("--health-check-endpoint", help="Operator-supplied public IP address or DNS name")
+            command.add_argument("--health-check-type", choices=("HTTP", "HTTPS", "TCP"))
+            command.add_argument("--health-check-port", type=int)
+            command.add_argument("--resolver-source-cidr", action="append", default=[],
+                                 help="Allowed inbound Resolver source IPv4 CIDR; may be repeated")
+            command.add_argument("--rds-engine", help="Explicit RDS database engine (postgres only)")
+            command.add_argument("--rds-engine-version", help="Explicit RDS engine version")
+            command.add_argument("--rds-instance-class", help="RDS DB instance class")
+            command.add_argument("--rds-master-username", help="RDS master username")
+            command.add_argument("--rds-source-run", help="Run ID containing the tracked source DB instance")
+            command.add_argument("--confirm-rds-cost", action="store_true",
+                                 help="Approve ongoing database or snapshot charges")
+            command.add_argument("--accept-rds-risks", action="store_true",
+                                 help="Accept name-based instance, snapshot and DB subnet-group replacement risks")
+            command.add_argument("--lambda-package", help="Approved local Lambda ZIP package")
+            command.add_argument("--lambda-runtime", help="Explicit Lambda runtime")
+            command.add_argument("--lambda-handler", help="Explicit Lambda package handler")
+            command.add_argument("--lambda-role-arn", help="Existing narrowly scoped Lambda execution role ARN")
+            command.add_argument("--approve-lambda-package", action="store_true",
+                                 help="Approve the supplied non-secret Lambda deployment package")
+            command.add_argument("--accept-lambda-risks", action="store_true",
+                                 help="Accept Lambda and managed-role replacement, reuse and cleanup risks")
         if name in ("tag", "delete", "status"):
             command.add_argument("--run", help="Tracked run ID")
         if name == "tag":
@@ -303,9 +336,133 @@ def run(args: argparse.Namespace) -> int:
                     args.tag_values = [value]
         else:
             kinds = kinds * args.quantity
+        rds_kinds = {"rds-db-instance", "rds-db-snapshot"}
+        rds_options = (args.rds_engine or args.rds_engine_version or args.rds_instance_class or
+                       args.rds_master_username or args.rds_source_run or args.confirm_rds_cost or
+                       args.accept_rds_risks)
+        if rds_options and not rds_kinds.intersection(kinds):
+            raise ValueError("RDS options require an exact RDS resource type.")
+        if rds_kinds.intersection(kinds):
+            if len(kinds) != 1 or args.depends_on:
+                raise ValueError("Select exactly one RDS resource without explicit dependencies.")
+            if kinds[0] == "rds-db-instance" and args.rds_source_run:
+                raise ValueError("--rds-source-run is only valid for an RDS snapshot.")
+            if kinds[0] == "rds-db-snapshot" and any((
+                    args.rds_engine, args.rds_engine_version, args.rds_instance_class,
+                    args.rds_master_username)):
+                raise ValueError("Engine and instance settings are not valid for an RDS snapshot.")
         bundle = None
         load_balancer_bundle = False
         asg_bundle = False
+        route53_bundle = False
+        rds_bundle = bool(rds_kinds.intersection(kinds))
+        ecs_bundle = any(kind in ecs_executor.KINDS for kind in kinds)
+        lambda_bundle = "lambda" in kinds
+        lambda_options = (args.lambda_package or args.lambda_runtime or args.lambda_handler or
+                          args.lambda_role_arn or args.approve_lambda_package or args.accept_lambda_risks)
+        managed_lambda = False
+        if lambda_bundle:
+            if kinds != ["lambda"] or args.depends_on:
+                raise ValueError("Select exactly one Lambda function without explicit dependencies.")
+            if any((args.lambda_package, args.lambda_runtime, args.lambda_handler,
+                    args.lambda_role_arn, args.approve_lambda_package)):
+                if not args.accept_lambda_risks or not args.approve_lambda_package:
+                    raise ValueError("An external Lambda package requires explicit approval and risk acceptance.")
+                from .handlers.lambda_function import validate_config
+                bundle = {"package_path": args.lambda_package, "runtime": args.lambda_runtime,
+                          "handler": args.lambda_handler, "role_arn": args.lambda_role_arn,
+                          "accept_identity_risks": True, "accept_cleanup_risks": True,
+                          "approved_package": True}
+                validate_config(bundle)
+            else:
+                managed_lambda = True
+                bundle = {"managed_role": True, "accept_identity_risks": True,
+                          "accept_cleanup_risks": True, "accept_role_risks": True}
+        elif lambda_options:
+            raise ValueError("Lambda options require --types lambda.")
+        if rds_bundle:
+            if kinds[0] == "rds-db-instance":
+                bundle = {"Engine": args.rds_engine, "EngineVersion": args.rds_engine_version,
+                          "DBInstanceClass": args.rds_instance_class, "AllocatedStorage": 20,
+                          "MasterUsername": args.rds_master_username,
+                          "DeletionProtection": False,
+                          "BackupRetentionPeriod": 7, "MultiAZ": False,
+                          "PubliclyAccessible": False, "StorageEncrypted": True,
+                          "accept_cost": True, "accept_name_race": True,
+                          "accept_subnet_group_name_race": True}
+            else:
+                if not args.rds_source_run:
+                    raise ValueError("A standalone RDS snapshot requires --rds-source-run.")
+                source = manifests.load(root, args.rds_source_run)
+                instances = [item for item in source["resources"]
+                             if item["type"] == "rds-db-instance" and item["status"] == "ACTIVE"]
+                if len(instances) != 1 or not instances[0].get("key"):
+                    raise ValueError("The source run must contain exactly one active tracked RDS instance.")
+                bundle = {"source_run": args.rds_source_run, "source_key": instances[0]["key"],
+                          "accept_cost": True, "accept_name_race": True}
+            rds_executor.validate_config(kinds[0], bundle)
+        route53_selected = [kind for kind in kinds if kind in route53_executor.KINDS]
+        route53_options = args.hosted_zone_name or args.health_check_endpoint or \
+            args.health_check_type or args.health_check_port is not None or args.resolver_source_cidr
+        if route53_selected:
+            if len(kinds) != 1 or len(route53_selected) != 1 or args.depends_on or \
+                    args.nat_public_network or args.confirm_nat_cost or args.ami_id or \
+                    args.instance_type or args.service_linked_role_arn or args.listener_port is not None or \
+                    args.lb_type or args.accept_instance_risks or args.accept_asg_risks or \
+                    args.accept_asg_cleanup_risks or args.accept_elbv2_risks or \
+                    args.accept_classic_elb_risks or args.accept_ecs_risks or \
+                    args.accept_ecs_cleanup_risks:
+                raise ValueError("Select exactly one Route 53 resource with only its explicit configuration.")
+            selected = route53_selected[0]
+            if selected == "route53-hosted-zone":
+                zone_name = args.hosted_zone_name
+                if zone_name is None and not args.types:
+                    zone_name = input("Private hosted-zone DNS name (operator-supplied): ").strip()
+                bundle = {"zone_name": zone_name}
+            elif selected == "route53-health-check":
+                endpoint = args.health_check_endpoint
+                check_type = args.health_check_type
+                port = args.health_check_port
+                if not args.types:
+                    if endpoint is None:
+                        endpoint = input("Public health-check IP or DNS name (operator-supplied): ").strip()
+                    if check_type is None:
+                        check_type = input("Health-check type (HTTP, HTTPS, TCP): ").strip().upper()
+                    if port is None:
+                        port_value = input("Health-check port: ").strip()
+                        if not port_value.isdigit():
+                            raise ValueError("Specify a health-check port from 1 to 65535.")
+                        port = int(port_value)
+                bundle = {"endpoint": endpoint, "type": check_type, "port": port}
+            else:
+                source_cidrs = args.resolver_source_cidr
+                if not source_cidrs and not args.types:
+                    source_cidrs = [value.strip() for value in input(
+                        "Allowed inbound DNS source IPv4 CIDR(s), comma-separated: ").split(",")
+                                    if value.strip()]
+                bundle = {"source_cidrs": source_cidrs}
+            bundle = route53_executor.validate_config(selected, bundle)
+            route53_bundle = True
+        elif route53_options:
+            raise ValueError("Route 53 options require one exact Route 53 resource type.")
+        if ecs_bundle:
+            if len(kinds) != 1 or args.depends_on or args.nat_public_network or args.confirm_nat_cost or \
+                    args.ami_id or args.instance_type or args.accept_instance_risks or \
+                    args.accept_asg_risks or args.accept_asg_cleanup_risks or args.service_linked_role_arn:
+                raise ValueError("Select exactly one ECS type without other resource options or dependencies.")
+            if args.desired_count != 0:
+                raise ValueError("Starting ECS tasks is blocked: this restrictive private bundle has no image-pull egress. "
+                                 "No capacity update or task-start operation is supported.")
+            bundle = {"accept_best_effort": True, "accept_best_effort_cleanup": True}
+            if kinds[0] != "ecs-cluster":
+                bundle.update(image=args.image, execution_role_arn=args.execution_role_arn,
+                              task_role_arn=args.task_role_arn)
+            elif args.image or args.execution_role_arn or args.task_role_arn:
+                raise ValueError("A cluster-only create does not accept image or task-role options.")
+            ecs_executor.validate_config(kinds[0], bundle)
+        elif args.image or args.execution_role_arn or args.task_role_arn or args.desired_count or \
+                args.accept_ecs_risks or args.accept_ecs_cleanup_risks:
+            raise ValueError("ECS options require an exact ECS resource type.")
         if "asg" in kinds:
             if kinds != ["asg"] or args.depends_on or args.nat_public_network or args.confirm_nat_cost or \
                     args.accept_instance_risks:
@@ -360,7 +517,9 @@ def run(args: argparse.Namespace) -> int:
                 args.accept_classic_elb_risks:
             raise ValueError("Load balancer options require --types elb-classic or elb-v2.")
         internal_kinds = {"public-internet-gateway", "public-route-table",
-                          "elb-v2-network-handler", "elb-v2-target-group", "asg-launch-template"}
+                          "elb-v2-network-handler", "elb-v2-target-group", "asg-launch-template",
+                          route53_executor.SECURITY_GROUP_KIND, "rds-db-subnet-group",
+                          "rds-db-automated-backup", lambda_executor.ROLE_KIND}
         if internal_kinds.intersection(kinds):
             raise ValueError("Internal resources cannot be selected directly.")
         if args.nat_public_network:
@@ -384,20 +543,81 @@ def run(args: argparse.Namespace) -> int:
                 raise ValueError("--confirm-nat-cost requires --nat-public-network.")
             edges = (["subnet=vpc", "security-group=vpc", "ec2-instance=vpc",
                       "ec2-instance=subnet", "ec2-instance=security-group"]
-                     if bundle and not asg_bundle and not load_balancer_bundle else args.depends_on)
+                     if bundle and not asg_bundle and not load_balancer_bundle and
+                     not ecs_bundle and not route53_bundle and not rds_bundle and
+                     not lambda_bundle else args.depends_on)
         changes = tags.parse_changes(args.tag_values, []) if args.tag_values else {}
-        if asg_bundle:
+        if managed_lambda:
+            plan = lambda_executor.managed_plan()
+            kinds = [item.kind for item in plan]
+        elif ecs_bundle:
+            plan = ecs_executor.plan_for(kinds[0])
+            kinds = [item.kind for item in plan]
+        elif rds_bundle:
+            plan = rds_executor.plan_for(kinds[0])
+            kinds = [item.kind for item in plan]
+        elif asg_bundle:
             plan = executor.asg_plan()
             kinds = [item.kind for item in plan]
         elif load_balancer_bundle:
             edges = []
             plan = executor.load_balancer_plan(len(kinds), bundle["lb_type"])
             kinds = [item.kind for item in plan]
+        elif route53_bundle:
+            edges = []
+            plan = route53_executor.plan_for(kinds[0])
+            kinds = [item.kind for item in plan]
         else:
             plan = executor.plan_for_types(kinds, edges)
         print(f"Create preview: {', '.join(item.kind for item in plan)}")
         if bundle:
-            if asg_bundle:
+            if lambda_bundle:
+                print("The tool does not invoke Lambda. Identity and deletion checks are best-effort; "
+                      "replacements may be affected. A new revision may be accepted during provisioning "
+                      "or after acknowledged tagging.")
+                if managed_lambda:
+                    print("Creates a generated Hello World ZIP and a dedicated IAM role without "
+                          "identity policies. Cleanup can affect a reused or replaced role.")
+                    if not args.dry_run and not args.accept_lambda_risks and not confirm(
+                            "Accept Lambda and IAM role replacement, reuse and best-effort cleanup risks"):
+                        print("Cancelled.")
+                        return 0
+                else:
+                    print("Code and execution role are operator-supplied external prerequisites.")
+            elif rds_bundle:
+                print("RDS instances, backups and snapshots incur ongoing charges. "
+                      "Name-based operations can affect a concurrent replacement.")
+                if not args.dry_run and not args.accept_rds_risks and not confirm(
+                        "Accept RDS instance, snapshot and DB subnet-group replacement risks"):
+                    print("Cancelled.")
+                    return 0
+                if not args.dry_run and not args.confirm_rds_cost and not confirm("Approve ongoing RDS costs"):
+                    print("Cancelled.")
+                    return 0
+                if "rds-db-instance" in kinds:
+                    print("Private encrypted instance with 20 GiB gp2 storage; "
+                          "no security-group ingress or egress. "
+                          "Automated backups are retained for seven days while the instance exists.")
+                    print("Deletion protection is off for this disposable instance. "
+                          "The tool never disables protection on an existing instance.")
+                    print("Confirmed cleanup deletes the DB, its automated backups and its tracked final snapshot.")
+            elif ecs_bundle:
+                print("ECS creation and generation checks are best-effort; a concurrent replacement "
+                      "may cause adoption or mutation of another cluster or service.")
+                if not args.dry_run and not args.accept_ecs_risks and \
+                        not confirm("Accept ECS identity and replacement risks"):
+                    print("Cancelled.")
+                    return 0
+                print("ECS deletion uses repeated best-effort observations and remains unverified.")
+                if not args.dry_run and not args.accept_ecs_cleanup_risks and \
+                        not confirm("Accept best-effort ECS cleanup"):
+                    print("Cancelled.")
+                    return 0
+                print("No tasks are started. Service desired count is zero; private networking has no "
+                      "ingress, egress, public IP, internet gateway or NAT gateway.")
+                if bundle.get("image"):
+                    print(f"Approved image: {bundle['image']}. Existing roles are read and validated, never modified.")
+            elif asg_bundle:
                 print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
                       "Min and desired capacity are zero; max capacity is one. No instances are launched.")
                 print("ASG creation identity and name-based tag/delete checks are best-effort. "
@@ -427,6 +647,15 @@ def run(args: argparse.Namespace) -> int:
                         not confirm(f"Accept {service} ownership and deletion risks"):
                     print("Cancelled.")
                     return 0
+            elif route53_bundle:
+                if kinds[-1] == "route53-health-check":
+                    print("Route 53 health checks incur ongoing charges and use only the operator-supplied "
+                          "endpoint; public reachability of DNS names is not inferred.")
+                elif kinds[-1] == "route53-resolver-endpoint":
+                    print("Inbound Resolver endpoints incur ongoing charges. Only supplied source CIDRs "
+                          "are allowed on TCP/UDP 53; outbound endpoints are unsupported.")
+                else:
+                    print("Private hosted zones incur ongoing charges and use only the supplied DNS name.")
             else:
                 print(f"AMI: {bundle['image_id']}; instance type: {bundle['instance_type']}. "
                       "An instance, generated ENI, and EBS volumes incur charges.")
@@ -455,6 +684,8 @@ def run(args: argparse.Namespace) -> int:
         if not args.dry_run and not args.yes and not confirm("Proceed"):
             print("Cancelled.")
             return 0
+        if rds_bundle and "rds-db-instance" in kinds and not args.dry_run:
+            bundle["master_password"] = getpass.getpass("RDS master password: ")
         session = create_session(args.profile, args.region, args.env_file)
         with manifests.locked(root):
             run_id = executor.create(session, root, kinds, changes, args.dry_run, plan=plan, bundle=bundle)
@@ -478,11 +709,26 @@ def run(args: argparse.Namespace) -> int:
             cleanup_bundle = args.command == "delete" and resource.get("status") in ("DELETED", "CANCELLED") and any(
                 item.get("managed_parent") == resource.get("key") and
                 item.get("status") not in ("DELETED", "CANCELLED") and not (
+                    resource["type"] == "lambda" and item.get("status") == "DELETION_ASSUMED") and not (
                     resource["type"] == "asg" and executor.asg_child_cleanup_ready(item))
                 for item in run["resources"])
+            cleanup_lambda = args.command == "delete" and resource["type"] == "lambda" and \
+                resource.get("status") == "DELETION_ASSUMED" and any(
+                    item.get("managed_parent") == resource.get("key") and
+                    item.get("status") not in ("DELETED", "CANCELLED", "DELETION_ASSUMED")
+                    for item in run["resources"])
             pending_asg = args.command == "delete" and resource["type"] == "asg" and \
                 resource.get("status") == "DELETE_PENDING"
-            if resource.get("status") in allowed_statuses or cleanup_instance or cleanup_bundle or pending_asg:
+            pending_ecs = args.command == "delete" and resource["type"] in ecs_executor.KINDS and \
+                resource.get("status") == "DELETE_PENDING"
+            pending_route53 = args.command == "delete" and resource["type"] in route53_executor.KINDS and \
+                resource.get("status") == "DELETE_PENDING"
+            pending_rds = args.command == "delete" and resource["type"] in rds_executor.KINDS and \
+                resource.get("status") == "DELETE_PENDING"
+            pending_lambda = args.command == "delete" and resource["type"] == "lambda" and \
+                resource.get("status") == "DELETE_PENDING"
+            if resource.get("status") in allowed_statuses or cleanup_instance or cleanup_bundle or cleanup_lambda or \
+                    pending_asg or pending_ecs or pending_route53 or pending_rds or pending_lambda:
                 candidates.append((run, resource))
     if getattr(args, "arn", None):
         candidates = [(run, resource) for run, resource in candidates if resource.get("id") == args.arn]
@@ -507,7 +753,10 @@ def run(args: argparse.Namespace) -> int:
                             (item.get("status") in allowed_statuses or (
                                 args.command == "delete" and (
                                     item.get("status") == "CLEANUP_READY" or
-                                    resource["type"] == "asg" and item.get("status") == "DELETE_PENDING")
+                                    resource["type"] in ("asg", "lambda", *ecs_executor.KINDS,
+                                                         *route53_executor.PARENT_KINDS,
+                                                         *rds_executor.KINDS) and
+                                    item.get("status") == "DELETE_PENDING")
                             )) and (run, item) not in expanded)
     selected = expanded
     changes = None
@@ -532,6 +781,20 @@ def run(args: argparse.Namespace) -> int:
         if args.command == "delete":
             print("Cleanup automatically waits for spaced absence observations, up to five minutes "
                   "per resource (normally at least ten minutes for the full bundle), and remains unverified.")
+    if any(item["type"] in ecs_executor.KINDS for _, item in selected):
+        print("ECS generation checks are best-effort. Cleanup waits up to five minutes per resource "
+              "and may remain pending much longer for AWS task-definition deletion.")
+    if any(item["type"] == "lambda" for _, item in selected):
+        print("Lambda name-based checks cannot prevent replacement races. "
+              "Acknowledged tagging may checkpoint a changed revision; "
+              "deletion observations are best-effort and unverified.")
+    if any(item["type"] in rds_executor.KINDS for _, item in selected):
+        print("RDS name-based checks cannot prevent a concurrent resource replacement.")
+        if args.command == "delete":
+            print("Instance cleanup deletes data, automated backups and the tracked final snapshot; "
+                  "separately created snapshots remain in their own runs and incur charges.")
+        elif any(item["type"] == rds_executor.AUTOMATED_BACKUP for _, item in selected):
+            print("Automated-backup tag updates are unsupported; those tags will not change.")
     if args.command == "delete" and any(executor.waits_for_load_balancer_cleanup(item) for _, item in selected):
         print("Load balancer cleanup may wait up to five minutes; deletion remains best-effort.")
     for _, item in selected:
@@ -552,7 +815,9 @@ def run(args: argparse.Namespace) -> int:
     session = create_session(args.profile, args.region, args.env_file)
     with manifests.locked(root):
         actionable = [item for _, item in selected if item.get("id") is not None and
-                      item.get("status") != "DELETION_ASSUMED"]
+                      item.get("status") != "DELETION_ASSUMED" or (
+                          item["type"] in ("lambda", *ecs_executor.KINDS, *rds_executor.KINDS) and
+                          item.get("status") in ("CANCELLED", "DELETION_ASSUMED"))]
         executor.change(session, root, selected[0][0], actionable,
                         args.command, changes, args.dry_run)
         updated = manifests.load(root, selected[0][0]["run_id"]) if (
@@ -569,6 +834,12 @@ def run(args: argparse.Namespace) -> int:
         print("Bundle cleanup observed; deletion remains best-effort and charges may continue.")
     elif args.command == "delete" and any(item["type"] == "asg" for _, item in selected):
         print("ASG cleanup remains best-effort and deletion is unverified.")
+    elif args.command == "delete" and any(item["type"] in ecs_executor.KINDS for _, item in selected):
+        print("ECS bundle cleanup observed; deletion remains best-effort and unverified.")
+    elif args.command == "delete" and any(item["type"] == "lambda" for _, item in selected):
+        print("Lambda and any managed-role deletion are assumed after best-effort observations, not proven.")
+    elif args.command == "tag" and any(item["type"] == rds_executor.AUTOMATED_BACKUP for _, item in selected):
+        print("Supported resource tags updated; automated-backup tag updates are unsupported.")
     else:
         print("Operation complete.")
     return 0

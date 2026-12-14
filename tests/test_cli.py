@@ -14,6 +14,95 @@ from aws_cli.cli import main
 
 
 class CliTests(unittest.TestCase):
+    def test_lambda_generated_bundle_requires_risk_confirmation_before_authentication(self):
+        with patch("aws_cli.cli.create_session") as session, \
+                patch("builtins.input", return_value="n"), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["create", "--types", "lambda", "--yes"]), 0)
+        self.assertIn("lambda-execution-role, lambda", output.getvalue())
+        self.assertIn("Cancelled", output.getvalue())
+        session.assert_not_called()
+
+    def test_lambda_generated_bundle_dispatches_without_package_or_role(self):
+        with patch("aws_cli.cli.create_session", return_value=Mock()), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.executor.create", return_value="run") as create, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["create", "--types", "lambda",
+                                   "--accept-lambda-risks", "--yes"]), 0)
+        self.assertEqual(["lambda-execution-role", "lambda"], create.call_args.args[2])
+        self.assertTrue(create.call_args.kwargs["bundle"]["managed_role"])
+
+    def test_lambda_dispatches_explicit_configuration(self):
+        args = ["create", "--types", "lambda", "--lambda-package", "approved.zip",
+                "--lambda-runtime", "python3.12", "--lambda-handler", "app.handler",
+                "--lambda-role-arn", "arn:aws:iam::325880643273:role/lambda-test",
+                "--approve-lambda-package", "--accept-lambda-risks", "--yes"]
+        with patch("aws_cli.cli.create_session", return_value=Mock()), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.executor.create", return_value="run") as create, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        self.assertEqual("approved.zip", create.call_args.kwargs["bundle"]["package_path"])
+        self.assertEqual(["lambda"], create.call_args.args[2])
+
+    def test_rds_instance_preview_requires_separate_cost_approval(self):
+        args = ["create", "--types", "rds-db-instance", "--rds-engine", "postgres",
+                "--rds-engine-version", "16.3", "--rds-instance-class", "db.t3.micro",
+                "--rds-master-username", "dbadmin", "--accept-rds-risks", "--yes"]
+        with patch("aws_cli.cli.create_session") as session, \
+                patch("builtins.input", return_value="n"), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(args), 0)
+        session.assert_not_called()
+        self.assertIn("rds-db-subnet-group", out.getvalue())
+        self.assertIn("Cancelled", out.getvalue())
+
+    def test_rds_instance_password_is_supplied_only_after_approval(self):
+        args = ["create", "--types", "rds-db-instance", "--rds-engine", "postgres",
+                "--rds-engine-version", "16.3", "--rds-instance-class", "db.t3.micro",
+                "--rds-master-username", "dbadmin", "--accept-rds-risks",
+                "--confirm-rds-cost", "--yes"]
+        with patch("aws_cli.cli.create_session", return_value=Mock()), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.getpass.getpass", return_value="test-password") as password, \
+                patch("aws_cli.cli.executor.create", return_value="run") as create, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(args), 0)
+        password.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["bundle"]["master_password"], "test-password")
+        self.assertNotIn("test-password", out.getvalue())
+
+    def test_rds_snapshot_requires_a_tracked_active_source(self):
+        source_run = "146c4c1e-f4f2-4deb-b327-634efae988b4"
+        args = ["create", "--types", "rds-db-snapshot", "--rds-source-run", source_run,
+                "--accept-rds-risks", "--confirm-rds-cost", "--yes"]
+        source = {"resources": [{"key": "db-key", "type": "rds-db-instance", "status": "ACTIVE"}]}
+        with patch("aws_cli.cli.manifests.load", return_value=source), \
+                patch("aws_cli.cli.manifests.locked", return_value=nullcontext()), \
+                patch("aws_cli.cli.create_session", return_value=Mock()), \
+                patch("aws_cli.cli.executor.create", return_value="run") as create, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        self.assertEqual(create.call_args.kwargs["bundle"]["source_key"], "db-key")
+        self.assertEqual(create.call_args.kwargs["bundle"]["source_run"], source_run)
+        source["resources"][0]["status"] = "DELETED"
+        with patch("aws_cli.cli.manifests.load", return_value=source), \
+                patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()):
+            self.assertEqual(main(args), 1)
+        session.assert_not_called()
+
+    def test_rds_options_are_rejected_for_other_types(self):
+        with patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main(["create", "--types", "vpc", "--rds-engine", "postgres", "--yes"]), 1)
+        self.assertIn("RDS options require", error.getvalue())
+        session.assert_not_called()
+
+    def test_rds_requires_configuration_before_authentication(self):
+        for kind in ("rds-db-instance", "rds-db-snapshot"):
+            with self.subTest(kind=kind), patch("aws_cli.cli.create_session") as session, \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["create", "--types", kind, "--yes"]), 1)
+                session.assert_not_called()
+
     def test_elbv2_tag_retry_requires_confirmation_and_dispatches(self):
         manifest = {"resources": [{"type": "elb-v2", "id": "alb-arn", "status": "TAG_PENDING",
                                    "pending_tags": {"purpose": "validation"}}]}
@@ -112,10 +201,14 @@ class CliTests(unittest.TestCase):
             self.assertEqual(select_numbers(3), [])
 
     def test_tag_and_delete_cancel_without_aws_calls(self):
+        run = {"run_id": "test-run", "resources": [
+            {"type": "lambda", "id": "test-function", "status": "ACTIVE"}
+        ]}
         for command in ("tag", "delete"):
             with self.subTest(command=command), patch("builtins.input", return_value="0"), \
+                    patch("aws_cli.cli.manifests.inventory", return_value=[run]), \
                     patch("aws_cli.cli.create_session") as session, redirect_stderr(io.StringIO()):
-                self.assertEqual(main([command]), 1)
+                self.assertEqual(main([command]), 0)
                 session.assert_not_called()
 
     def test_status_prints_sqs_and_sns_manual_checks(self):

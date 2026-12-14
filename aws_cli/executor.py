@@ -10,7 +10,7 @@ from time import monotonic, sleep
 
 from botocore.exceptions import ClientError
 
-from . import manifests, registry
+from . import manifests, registry, route53_executor
 from .auth import caller_identity
 from .handlers.s3 import S3Handler
 from .handlers.sns import SNSHandler
@@ -134,6 +134,15 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
            bundle: dict[str, str] | None = None) -> str | None:
     if not kinds:
         raise ValueError("Select at least one resource type.")
+    from . import ecs_executor, lambda_executor, rds_executor
+    if "lambda" in kinds:
+        return lambda_executor.create(session, root, kinds, user_tags, dry_run, plan, bundle)
+    if lambda_executor.ROLE_KIND in kinds:
+        raise ValueError("Managed Lambda roles cannot be created independently.")
+    if any(kind in rds_executor.KINDS or kind == rds_executor.SUBNET_GROUP for kind in kinds):
+        return rds_executor.create(session, root, kinds, user_tags, dry_run, plan, bundle)
+    if any(kind in ecs_executor.KINDS for kind in kinds):
+        return ecs_executor.create(session, root, kinds, user_tags, dry_run, plan, bundle)
     if user_tags:
         parse_changes([f"{key}={value}" for key, value in user_tags.items()], [])
     ordered = ordered_plan(plan if plan is not None else plan_for_types(kinds, []))
@@ -142,6 +151,8 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     instances = [item for item in ordered if item.kind == "ec2-instance"]
     asgs = [item for item in ordered if item.kind == "asg"]
     load_balancers = [item for item in ordered if item.kind in ("elb-v2", "elb-classic")]
+    route53_parents = [item for item in ordered if item.kind in route53_executor.KINDS]
+    plan_by_key = {item.key: item for item in ordered}
     if "elb-v2-network-handler" in kinds or \
             ("elb-v2-target-group" in kinds and not load_balancers) or \
             ("asg-launch-template" in kinds and not asgs):
@@ -212,9 +223,41 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 item.key for item in ordered if item.kind in (
                     "vpc", "subnet", "security-group", "elb-v2-target-group")}:
             raise ValueError("Every load balancer networking resource must belong to one parent bundle.")
+    elif route53_parents:
+        parent = route53_parents[0]
+        if len(route53_parents) != 1 or bundle is None:
+            raise ValueError("Each Route 53 create requires exactly one configured resource.")
+        bundle = route53_executor.validate_config(parent.kind, bundle)
+        if parent.kind == "route53-hosted-zone":
+            expected_kinds = Counter(("vpc", parent.kind))
+            children = [plan_by_key[key] for key in parent.dependencies]
+            if Counter(item.kind for item in ordered) != expected_kinds or \
+                    len(children) != 1 or children[0].kind != "vpc" or \
+                    children[0].dependencies:
+                raise ValueError("Hosted-zone bundle must contain one dedicated VPC.")
+        elif parent.kind == "route53-health-check":
+            if Counter(item.kind for item in ordered) != Counter((parent.kind,)) or parent.dependencies:
+                raise ValueError("Health checks cannot have managed dependencies.")
+        else:
+            children = [plan_by_key[key] for key in parent.dependencies]
+            expected_children = Counter(("vpc", "subnet", "subnet",
+                                         route53_executor.SECURITY_GROUP_KIND))
+            if Counter(item.kind for item in ordered) != expected_children + Counter((parent.kind,)) or \
+                    Counter(item.kind for item in children) != expected_children:
+                raise ValueError("Resolver endpoint bundle requires its dedicated VPC, two subnets, "
+                                 "and security group.")
+            vpc = next(item for item in children if item.kind == "vpc")
+            if vpc.dependencies or any(item.dependencies != (vpc.key,)
+                                       for item in children if item is not vpc):
+                raise ValueError("Resolver endpoint children must use their dedicated VPC.")
+            if len({item.key for item in children}) != len(children):
+                raise ValueError("Resolver endpoint dependencies cannot be shared.")
+            group = next(item for item in children
+                         if item.kind == route53_executor.SECURITY_GROUP_KIND)
+            if group.dependencies != (vpc.key,):
+                raise ValueError("Resolver security group must use its dedicated VPC.")
     elif bundle is not None:
         raise ValueError("AMI settings are only valid for an instance bundle.")
-    plan_by_key = {item.key: item for item in ordered}
     for kind in kinds:
         if kind in registry.BLOCKED:
             raise ValueError(f"Resource type {kind} is blocked: {registry.BLOCKED[kind]}")
@@ -235,10 +278,14 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
     zone = handler_for("ec2-instance").availability_zone(session, bundle["instance_type"]) if instances or asgs else None
     load_balancer_zones = ApplicationLoadBalancerHandler.availability_zones(session) \
         if load_balancers else None
+    resolver_zones = ApplicationLoadBalancerHandler.availability_zones(session) \
+        if route53_parents and route53_parents[0].kind == "route53-resolver-endpoint" else None
     if zone:
         print(f"Instance Availability Zone: {zone}")
     if load_balancer_zones:
         print(f"Load Balancer Availability Zones: {', '.join(load_balancer_zones)}")
+    if resolver_zones:
+        print(f"Resolver Availability Zones: {', '.join(resolver_zones[:2])}")
     run_id = str(uuid.uuid4())
     owner = {"team": "omnitrix", "managed-by": "aws-resource-tool",
              "created-by": getpass.getuser(), "run-id": run_id}
@@ -246,6 +293,8 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 "region": session.region_name, "caller_arn": identity["Arn"],
                 "created_at": now(), "resources": []}
     load_balancer_children = {}
+    route53_children = {}
+    route53_subnet_ordinals = {}
     subnet_ordinals = {}
     for parent in load_balancers:
         for key in parent.dependencies:
@@ -253,6 +302,13 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
         subnets = [key for key in parent.dependencies if plan_by_key[key].kind == "subnet"]
         for ordinal, key in enumerate(subnets):
             subnet_ordinals[key] = ordinal
+    for parent in route53_parents:
+        for key in parent.dependencies:
+            route53_children[key] = parent.key
+        if parent.kind == "route53-resolver-endpoint":
+            subnets = [key for key in parent.dependencies if plan_by_key[key].kind == "subnet"]
+            for ordinal, key in enumerate(subnets):
+                route53_subnet_ordinals[key] = ordinal
     for item in ordered:
         record = {
             "key": item.key, "id": None, "name": f"aws-resource-{uuid.uuid4()}",
@@ -281,6 +337,17 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                     ordinal = subnet_ordinals[item.key]
                     record["availability_zone"] = load_balancer_zones[ordinal]
                     record["cidr_block"] = f"10.0.{ordinal + 1}.0/24"
+        elif route53_parents:
+            if item in route53_parents:
+                record["bundle_config"] = bundle.copy()
+            elif item.key in route53_children:
+                record["managed_parent"] = route53_children[item.key]
+                if item.kind == "subnet":
+                    ordinal = route53_subnet_ordinals[item.key]
+                    record["availability_zone"] = resolver_zones[ordinal]
+                    record["cidr_block"] = f"10.0.{ordinal + 1}.0/24"
+                elif item.kind == route53_executor.SECURITY_GROUP_KIND:
+                    record["resolver_source_cidrs"] = bundle["source_cidrs"]
         manifest["resources"].append(record)
     manifests.save(root, manifest)
     print(f"Run ID: {run_id}")
@@ -328,11 +395,23 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
                 session, record["name"], {**user_tags, **owner}, dependencies,
                 by_key[record["managed_parent"]]["bundle_config"]["listener_port"],
             )
-        elif (instances or asgs or load_balancers) and record["type"] == "subnet" and \
+        elif route53_parents and record["type"] == route53_executor.SECURITY_GROUP_KIND:
+            receipt = handler.create_for_resolver(
+                session, record["name"], {**user_tags, **owner}, dependencies,
+                record["resolver_source_cidrs"],
+            )
+        elif route53_parents and record["type"] in route53_executor.KINDS:
+            receipt = handler.create_configured(
+                session, record["name"], {**user_tags, **owner, "Name": record["name"]},
+                dependencies, record["bundle_config"], record["key"],
+            )
+        elif (instances or asgs or load_balancers or
+              route53_parents and route53_parents[0].kind == "route53-resolver-endpoint") and \
+                record["type"] == "subnet" and \
                 "availability_zone" in record:
             arguments = (session, record["name"], {**user_tags, **owner}, dependencies,
                          record["availability_zone"])
-            if load_balancers:
+            if load_balancers or route53_parents:
                 receipt = handler.create_in_zone(*arguments, record["cidr_block"])
             else:
                 receipt = handler.create_in_zone(*arguments)
@@ -366,8 +445,9 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             record["creation_identity"] = handler.capture_identity(
                 session, record["id"], record["creation_identity"])
             manifests.save(root, manifest)
-        if (instances or asgs) and record["type"] == "subnet":
-            handler.verify_zone(session, record["id"], zone)
+        if (instances or asgs or route53_parents and
+                route53_parents[0].kind == "route53-resolver-endpoint") and record["type"] == "subnet":
+            handler.verify_zone(session, record["id"], record["availability_zone"])
         if isinstance(handler, ApplicationLoadBalancerHandler):
             verify(session, manifest, record, statuses=("UNVERIFIED",), initializing=True)
             for key in record["dependencies"]:
@@ -456,6 +536,11 @@ def create(session, root: Path, kinds: list[str], user_tags: dict[str, str],
             guard(session)
             handler.initialize_tags(session, record["id"], record["creation_identity"],
                                     {**user_tags, **owner})
+        elif route53_parents and record["type"] in (
+                "route53-hosted-zone", "route53-health-check"):
+            guard(session)
+            handler.initialize_tags(
+                session, record["id"], {**user_tags, **owner, "Name": record["name"]})
         verify(session, manifest, record, statuses=("UNVERIFIED",))
         if isinstance(handler, VolumeHandler):
             state = handler.state(session, record["id"])
@@ -511,6 +596,16 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
             not isinstance(resource.get("bundle_config"), dict) or
             resource["bundle_config"].get("accept_best_effort") is not True):
         raise ValueError("ASG identity risk acceptance is missing.")
+    if resource["type"] in ("ecs-cluster", "ecs-task-definition", "ecs-service") and (
+            not isinstance(resource.get("bundle_config"), dict) or
+            resource["bundle_config"].get("accept_best_effort") is not True or
+            resource["bundle_config"].get("accept_best_effort_cleanup") is not True):
+        raise ValueError("ECS identity and cleanup risk acceptance is missing.")
+    if resource["type"] == "lambda" and (
+            not isinstance(resource.get("bundle_config"), dict) or
+            resource["bundle_config"].get("accept_identity_risks") is not True or
+            resource["bundle_config"].get("accept_cleanup_risks") is not True):
+        raise ValueError("Lambda identity and cleanup risk acceptance is missing.")
     if not resource.get("id") or not resource.get("creation_identity"):
         raise ValueError("Creation evidence is missing.")
     owner = resource.get("ownership_tags")
@@ -533,8 +628,10 @@ def verify(session, manifest: dict, resource: dict, *, statuses: tuple[str, ...]
             )
         else:
             matcher = handler.matches_cleanup_identity
-    elif resource["status"] == "DELETE_PENDING" and resource.get("delete_acknowledged") is True and \
-            callable(getattr(handler, "matches_deletion_identity", None)):
+    elif resource["status"] == "DELETE_PENDING" and callable(
+            getattr(handler, "matches_deletion_identity", None)) and (
+                resource.get("delete_acknowledged") is True or
+                resource["type"] in route53_executor.KINDS):
         matcher = handler.matches_deletion_identity
     else:
         matcher = handler.matches_creation_identity if initializing else handler.matches_identity
@@ -879,6 +976,52 @@ def finish_load_balancer_cleanup(session, root: Path, manifest: dict, parent: di
     return True
 
 
+def route53_cleanup_children(session, manifest: dict, parent: dict) -> list[dict]:
+    if manifest.get("account") != guard(session).get("Account") or \
+            manifest.get("region") != session.region_name:
+        raise ValueError("Manifest account or region does not match the caller.")
+    if parent.get("type") not in route53_executor.PARENT_KINDS or \
+            parent.get("status") != "BUNDLE_CLEANUP_PENDING" or parent.get("created") is not True or \
+            not parent.get("id") or not parent.get("creation_identity") or \
+            parent.get("delete_verified") is not True or parent.get("delete_acknowledged") is not True:
+        raise ValueError("Route 53 bundle cleanup evidence is incomplete.")
+    owner = parent.get("ownership_tags")
+    if not isinstance(owner, dict) or owner.get("run-id") != manifest["run_id"] or \
+            owner.get("team") != "omnitrix" or owner.get("managed-by") != "aws-resource-tool" or \
+            not owner.get("created-by") or "aws-resource-base" in owner:
+        raise ValueError("Route 53 bundle ownership evidence is incomplete.")
+    children = [item for item in manifest["resources"] if item.get("managed_parent") == parent["key"]]
+    expected = (["vpc"] if parent["type"] == "route53-hosted-zone" else
+                ["vpc", "subnet", "subnet", route53_executor.SECURITY_GROUP_KIND])
+    if Counter(item.get("type") for item in children) != Counter(expected) or \
+            len(parent.get("dependencies", [])) != len(children) or \
+            set(parent["dependencies"]) != {item.get("key") for item in children}:
+        raise ValueError("Route 53 bundle cleanup graph is incomplete.")
+    by_kind = {}
+    for child in children:
+        by_kind.setdefault(child["type"], []).append(child)
+    vpc = by_kind["vpc"][0]
+    if vpc.get("dependencies") or any(child.get("dependencies") != [vpc["key"]]
+                                      for child in children if child is not vpc):
+        raise ValueError("Route 53 bundle child dependencies are invalid.")
+    if any(item.get("status") == "CANCELLED" and
+           (item.get("id") is not None or item.get("created") is not False) for item in children):
+        raise ValueError("Cancelled Route 53 child has uncertain creation evidence.")
+    if handler_for_resource(parent).exists(session, parent["id"]):
+        raise ValueError("Route 53 parent absence is unverified; child cleanup is blocked.")
+    return children
+
+
+def finish_route53_cleanup(session, root: Path, manifest: dict, parent: dict) -> bool:
+    children = route53_cleanup_children(session, manifest, parent)
+    if any(item.get("status") not in ("DELETED", "CANCELLED") for item in children):
+        return False
+    parent["status"] = "DELETED"
+    parent["deleted_at"] = now()
+    manifests.save(root, manifest)
+    return True
+
+
 def asg_absence_observed(resource: dict) -> bool:
     count = resource.get("absence_observations")
     first = resource.get("absence_first_at")
@@ -1042,6 +1185,13 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             raise ValueError("Tag changes are required.")
         parse_changes([f"{k}={v}" for k, v in changes.items() if v is not None],
                       [k for k, v in changes.items() if v is None])
+    from . import ecs_executor, lambda_executor, rds_executor
+    if any(item["type"] in ("lambda", lambda_executor.ROLE_KIND) for item in manifest["resources"]):
+        return lambda_executor.change(session, root, manifest, resources, operation, changes, dry_run)
+    if any(item["type"] in rds_executor.KINDS for item in manifest["resources"]):
+        return rds_executor.change(session, root, manifest, resources, operation, changes, dry_run)
+    if any(item["type"] in ecs_executor.KINDS for item in manifest["resources"]):
+        return ecs_executor.change(session, root, manifest, resources, operation, changes, dry_run)
     guard(session)
     manifest = manifests.load(root, manifest["run_id"])
     ids = [r["id"] if r["id"] is not None else r.get("key") for r in resources]
@@ -1114,11 +1264,14 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                 ordered.append(resource)
                 remaining.remove(resource)
         resources = ordered
-    statuses = ("ACTIVE", "FAILED", "CLEANUP_READY") if operation == "delete" else ("ACTIVE",)
+    statuses = ("ACTIVE", "FAILED", "CLEANUP_READY", "DELETE_PENDING") \
+        if operation == "delete" else ("ACTIVE",)
     for resource in resources:
         if operation == "delete" and resource["status"] == "BUNDLE_CLEANUP_PENDING":
             if resource["type"] == "asg":
                 asg_cleanup_children(session, manifest, resource)
+            elif resource["type"] in route53_executor.PARENT_KINDS:
+                route53_cleanup_children(session, manifest, resource)
             else:
                 load_balancer_cleanup_children(session, manifest, resource)
     handlers = []
@@ -1157,6 +1310,8 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             if parent["status"] == "BUNDLE_CLEANUP_PENDING":
                 if parent["type"] == "asg":
                     asg_cleanup_children(session, manifest, parent)
+                elif parent["type"] in route53_executor.PARENT_KINDS:
+                    route53_cleanup_children(session, manifest, parent)
                 else:
                     load_balancer_cleanup_children(session, manifest, parent)
             if parent["type"] == "asg" and parent["status"] == "CANCELLED":
@@ -1253,6 +1408,17 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                                                    resource.get("cleanup_disassociation_acknowledged") is True)
                         else:
                             handler.delete_partial(session, resource["id"], resource["creation_identity"])
+                    elif callable(getattr(handler, "delete_tracked", None)):
+                        def checkpoint(operation_name: str, change_id: str | None) -> None:
+                            guard(session)
+                            resource["route53_delete_operation"] = operation_name
+                            if change_id is None:
+                                resource.pop("route53_delete_change_id", None)
+                            else:
+                                resource["route53_delete_change_id"] = change_id
+                            manifests.save(root, manifest)
+
+                        handler.delete_tracked(session, resource, checkpoint)
                     else:
                         handler.delete(session, resource["id"])
                 except ClientError as exc:
@@ -1309,7 +1475,8 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
                     guard(session)
                     exists = handler.exists(session, resource["id"])
             if not exists:
-                if resource["type"] in ("elb-v2", "elb-classic", "asg"):
+                if resource["type"] in ("elb-v2", "elb-classic", "asg") or \
+                        resource["type"] in route53_executor.PARENT_KINDS:
                     resource["status"] = "BUNDLE_CLEANUP_PENDING"
                 else:
                     resource["status"] = "DELETED"
@@ -1322,6 +1489,8 @@ def change(session, root: Path, manifest: dict, resources: list[dict],
             if resource["status"] == "BUNDLE_CLEANUP_PENDING":
                 if resource["type"] == "asg":
                     finish_asg_cleanup(session, root, manifest, resource)
+                elif resource["type"] in route53_executor.PARENT_KINDS:
+                    finish_route53_cleanup(session, root, manifest, resource)
                 else:
                     finish_load_balancer_cleanup(session, root, manifest, resource)
 
@@ -1369,6 +1538,11 @@ def retry_elbv2_tags(session, root: Path, run_id: str, resource_id: str,
 def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
     """Reconcile receipts and resume checkpointed initialization and cleanup."""
     manifest = manifests.load(root, run_id)
+    from . import lambda_executor, rds_executor
+    if any(item["type"] in ("lambda", lambda_executor.ROLE_KIND) for item in manifest["resources"]):
+        return lambda_executor.recover(session, root, manifest)
+    if any(item["type"] in rds_executor.KINDS for item in manifest["resources"]):
+        return rds_executor.recover(session, root, manifest)
     identity = guard(session)
     if manifest.get("account") != identity.get("Account") or manifest.get("region") != session.region_name:
         raise ValueError("Manifest account or region does not match the caller.")
@@ -1378,6 +1552,12 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
     for resource in manifest["resources"]:
         status = resource["status"]
         label = resource.get("id") or resource.get("key")
+        from . import ecs_executor
+        ecs_run = any(item["type"] in ecs_executor.KINDS for item in manifest["resources"])
+        if ecs_run and status in ("DELETE_PENDING", "BUNDLE_CLEANUP_PENDING", "DELETION_ASSUMED"):
+            results.append(f"{label}: {ecs_executor.recover_deletion(session, root, manifest, resource)}")
+            unresolved = True
+            continue
         if status == "PLANNED":
             resource["status"] = "CANCELLED"
             manifests.save(root, manifest)
@@ -1588,6 +1768,56 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                 results.append(f"{label}: deletion evidence missing; manual investigation required")
                 unresolved = True
                 continue
+            if resource["type"] in route53_executor.KINDS:
+                handler = handler_for_resource(resource)
+                if resource["type"] == "route53-hosted-zone" and \
+                        "route53_delete_operation" not in resource and \
+                        "route53_delete_change_id" not in resource and \
+                        resource.get("delete_acknowledged") is not True:
+                    if not handler.exists(session, resource["id"]):
+                        results.append(f"{label}: no delete request recorded and zone absent; "
+                                       "manual investigation required")
+                        unresolved = True
+                        continue
+                    verify(session, manifest, resource, statuses=("DELETE_PENDING",))
+                    resource["status"] = "ACTIVE"
+                    manifests.save(root, manifest)
+                    results.append(f"{label}: preflight interrupted before deletion; repeat delete")
+                    continue
+                if resource["type"] == "route53-hosted-zone" and \
+                        resource.get("delete_acknowledged") is not True and \
+                        (resource.get("route53_delete_operation") != "delete" or
+                         not isinstance(resource.get("route53_delete_change_id"), str) or
+                         not resource["route53_delete_change_id"]):
+                    results.append(f"{label}: deletion outcome unknown; manual investigation required")
+                    unresolved = True
+                    continue
+                if handler.exists(session, resource["id"]):
+                    verify(session, manifest, resource, statuses=("DELETE_PENDING",))
+                    results.append(f"{label}: deletion still pending")
+                    unresolved = True
+                    continue
+                if resource["type"] == "route53-hosted-zone" and \
+                        resource.get("delete_acknowledged") is not True and \
+                        not handler.deletion_change_complete(session, resource["route53_delete_change_id"]):
+                    results.append(f"{label}: deletion change still pending")
+                    unresolved = True
+                    continue
+                resource["delete_acknowledged"] = True
+                if resource["type"] in route53_executor.PARENT_KINDS:
+                    resource["status"] = "BUNDLE_CLEANUP_PENDING"
+                    manifests.save(root, manifest)
+                    if finish_route53_cleanup(session, root, manifest, resource):
+                        results.append(f"{label}: deletion and managed children confirmed absent")
+                    else:
+                        results.append(f"{label}: parent absent; recorded children require cleanup")
+                        unresolved = True
+                else:
+                    resource["status"] = "DELETED"
+                    resource["deleted_at"] = now()
+                    manifests.save(root, manifest)
+                    results.append(f"{label}: confirmed deleted")
+                continue
             parent = by_key.get(resource.get("managed_parent"))
             if resource["type"] == "asg" or (parent is not None and parent.get("type") == "asg"):
                 if resource.get("delete_acknowledged") is not True:
@@ -1666,6 +1896,12 @@ def recover(session, root: Path, run_id: str) -> tuple[list[str], bool]:
                     unresolved = True
                 else:
                     results.append(f"{label}: managed children require cleanup; check status before repeating delete")
+                    unresolved = True
+            elif resource["type"] in route53_executor.PARENT_KINDS:
+                if finish_route53_cleanup(session, root, manifest, resource):
+                    results.append(f"{label}: deletion and managed children confirmed absent")
+                else:
+                    results.append(f"{label}: recorded children require cleanup")
                     unresolved = True
             elif finish_load_balancer_cleanup(session, root, manifest, resource):
                 results.append(f"{label}: bundle cleanup observed; deletion remains best-effort")

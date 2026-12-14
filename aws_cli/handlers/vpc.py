@@ -13,6 +13,7 @@ _NOT_FOUND = {
     "dhcp-options": "InvalidDhcpOptionID.NotFound",
     "subnet": "InvalidSubnetID.NotFound",
     "security-group": "InvalidGroup.NotFound",
+    "route53-resolver-security-group": "InvalidGroup.NotFound",
     "internet-gateway": "InvalidInternetGatewayID.NotFound",
     "network-acl": "InvalidNetworkAclID.NotFound",
     "route-table": "InvalidRouteTableID.NotFound",

@@ -8,12 +8,26 @@ from .handlers.elb_v2 import ApplicationLoadBalancerHandler, NetworkLoadBalancer
 from .handlers.elb_v2_target_group import TargetGroupHandler
 from .handlers.elb_classic import ClassicLoadBalancerHandler
 from .handlers.ecr import ECRHandler
+from .handlers.ecs import ECSClusterHandler, ECSTaskDefinitionHandler, ECSServiceHandler
 from .handlers.eip import ElasticIPHandler
 from .handlers.ec2_volume import VolumeHandler
 from .handlers.ec2_instance import InstanceHandler
 from .handlers.iam_policy import IAMPolicyHandler
+from .handlers.lambda_function import LambdaExecutionRoleHandler, LambdaHandler
 from .handlers.nat_gateway import NatGatewayHandler
 from .handlers.public_network import PublicInternetGatewayHandler, PublicRouteTableHandler
+from .handlers.rds import (
+    DBAutomatedBackupHandler,
+    DBInstanceHandler,
+    DBSnapshotHandler,
+    DBSubnetGroupHandler,
+)
+from .handlers.route53 import (
+    HealthCheckHandler,
+    HostedZoneHandler,
+    ResolverEndpointHandler,
+    ResolverSecurityGroupHandler,
+)
 from .handlers.s3 import S3Handler
 from .handlers.sns import SNSHandler
 from .handlers.sqs import SQSHandler
@@ -29,6 +43,9 @@ from .handlers.vpc import (
 from .models import Handler
 
 HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
+                                "ecs-cluster": ECSClusterHandler(),
+                                "ecs-task-definition": ECSTaskDefinitionHandler(),
+                                "ecs-service": ECSServiceHandler(),
                                 "asg": AutoScalingGroupHandler(),
                                 "asg-launch-template": LaunchTemplateHandler(),
                                 "apigw-rest": RestApiHandler(),
@@ -39,11 +56,21 @@ HANDLERS: dict[str, Handler] = {"cloudformation": CloudFormationHandler(),
                                 "elb-v2-target-group": TargetGroupHandler(),
                                 "s3": S3Handler(), "sqs": SQSHandler(), "sns": SNSHandler(),
                                 "iam-policy": IAMPolicyHandler(),
+                                "lambda": LambdaHandler(),
+                                "lambda-execution-role": LambdaExecutionRoleHandler(),
                                 "vpc": VPCHandler(), "security-group": SecurityGroupHandler(),
                                 "dhcp-options": DhcpOptionsHandler(),
                                 "eip": ElasticIPHandler(),
                                 "ec2-volume": VolumeHandler(),
                                 "ec2-instance": InstanceHandler(),
+                                "route53-hosted-zone": HostedZoneHandler(),
+                                "route53-health-check": HealthCheckHandler(),
+                                "route53-resolver-endpoint": ResolverEndpointHandler(),
+                                "route53-resolver-security-group": ResolverSecurityGroupHandler(),
+                                "rds-db-instance": DBInstanceHandler(),
+                                "rds-db-snapshot": DBSnapshotHandler(),
+                                "rds-db-subnet-group": DBSubnetGroupHandler(),
+                                "rds-db-automated-backup": DBAutomatedBackupHandler(),
                                 "nat-gateway": NatGatewayHandler(),
                                 "public-internet-gateway": PublicInternetGatewayHandler(),
                                 "public-route-table": PublicRouteTableHandler(),
@@ -60,12 +87,19 @@ READINESS = {"cloudformation": "mock-tested", "dynamodb": "mock-tested",
              "route-table": "mock-tested", "dhcp-options": "mock-tested",
              "eip": "mock-tested", "nat-gateway": "mock-tested",
              "ec2-volume": "mock-tested", "ec2-instance": "mock-tested",
-             "asg": "mock-tested"}
+             "asg": "mock-tested",
+             "ecs-cluster": "mock-tested", "ecs-task-definition": "mock-tested", "ecs-service": "mock-tested",
+             "route53-hosted-zone": "mock-tested", "route53-health-check": "mock-tested",
+             "route53-resolver-endpoint": "mock-tested",
+             "rds-db-instance": "mock-tested", "rds-db-snapshot": "mock-tested",
+             "lambda": "mock-tested"}
 
 BLOCKED = {
     "apigw-http": "Identity, tagging and deletion verification are not implemented.",
-    "ecs": "Immutable cluster identity and deletion verification are not implemented.",
-    "lambda": "Scoped execution role and lifecycle safeguards are not implemented.",
+    "ecs": "Use the exact ecs-cluster, ecs-task-definition, or ecs-service resource key.",
+    "route53": "Use route53-hosted-zone, route53-health-check, or route53-resolver-endpoint.",
+    "route53-resolver": "Only the inbound route53-resolver-endpoint is supported.",
+    "rds": "Use the exact rds-db-instance or rds-db-snapshot resource key.",
     "stepfunctions": "Scoped execution role and lifecycle safeguards are not implemented.",
     "ses": "Explicit email identity and verification safeguards are not implemented.",
     "beanstalk": "Immutable application identity and deletion verification are not implemented.",
@@ -93,13 +127,17 @@ CATALOG = (
     ("efs", "EFS file system"),
     ("beanstalk", "Elastic Beanstalk application"),
     ("ecr", "ECR repository"),
-    ("ecs", "ECS cluster"),
+    ("ecs-cluster", "ECS cluster only; no tasks; best-effort generation and deletion checks"),
+    ("ecs-task-definition", "ECS task definition; requires approved image and scoped roles"),
+    ("ecs-service", "ECS service; dedicated private networking; desired count zero"),
     ("eks", "EKS cluster; costly, requires networking"),
-    ("lambda", "Lambda function; requires execution role"),
-    ("rds", "RDS DB instance; costly"),
+    ("lambda", "Lambda Hello World function with a dedicated IAM role"),
+    ("rds-db-instance", "Private RDS DB instance and dedicated network; costly"),
+    ("rds-db-snapshot", "Snapshot of a tracked DB instance; storage charges apply"),
     ("redshift", "Redshift Serverless; costly"),
-    ("route53", "Private hosted zone; requires VPC"),
-    ("route53-resolver", "Resolver query log config; requires log destination"),
+    ("route53-hosted-zone", "Private hosted zone; dedicated VPC child; recurring charges apply"),
+    ("route53-health-check", "Public endpoint health check; requires operator-supplied endpoint"),
+    ("route53-resolver-endpoint", "Inbound Resolver endpoint; two private subnets and source CIDRs; costly"),
     ("ses", "SES email identity"),
     ("stepfunctions", "Standard state machine; requires execution role"),
     ("s3", "Private S3 bucket"),
